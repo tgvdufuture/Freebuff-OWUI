@@ -171,6 +171,7 @@ start pointless CLI turns.
 | `BRIDGE_API_KEY` | generated into `data/api-key.txt` | Key expected by `/v1`. |
 | `BRIDGE_STUB` | `1` | `0` = real mode (CLI is driven). |
 | `BRIDGE_MAX_SESSIONS` | `3` | Concurrent CLI sessions per account. |
+| `BRIDGE_SESSION_IDLE_MS` | `1800000` (30 min) | A CLI with no turn for this long is closed to free its Freebuff session; `0` disables it. |
 | `BRIDGE_OWUI_URL` | `http://127.0.0.1:8080` | Redirect target (Continue button). |
 | `BRIDGE_OWUI_KEY` | — | OpenWebUI API key for import (Settings → Account → API keys). A session token will not do: it expires. |
 | `BRIDGE_IMPORT_INTERVAL_MS` | `900000` (15 min) | Sync cycle; `0` disables it. |

@@ -248,6 +248,52 @@ test('une session morte n’est pas relancée en silence, son voisin continue', 
   assert.equal(voisin.text, 'quatre')
 })
 
+test('use(..., reopenDead) rouvre la session morte d’une consigne utilisateur', async () => {
+  FakeSession.opens = 0
+  const opened: FakeSession[] = []
+  const host = new SessionHost(async dir => {
+    const s = new FakeSession(dir, p => p)
+    opened.push(s)
+    return s
+  }, fakeSettings())
+
+  await host.use(PROJECT, s => s.send('un', () => {}))
+  opened[0]!.alive = false
+
+  const result = await host.use(
+    PROJECT,
+    s => s.send('deux', () => {}),
+    undefined,
+    undefined,
+    undefined,
+    true,
+  )
+  assert.equal(result.text, 'deux')
+  assert.equal(FakeSession.opens, 2, 'une seule nouvelle CLI')
+  assert.equal(opened[1]?.seen.length, 1, 'la consigne part dans la nouvelle session')
+})
+
+test('ready() rouvre une session morte pour une consigne, jamais sans elle', async () => {
+  FakeSession.opens = 0
+  const opened: FakeSession[] = []
+  const host = new SessionHost(async dir => {
+    const s = new FakeSession(dir, p => p)
+    opened.push(s)
+    return s
+  }, fakeSettings())
+
+  await host.ready(PROJECT)
+  opened[0]!.alive = false
+
+  await assert.rejects(host.ready(PROJECT), SessionGone)
+  assert.equal(FakeSession.opens, 1, 'sans consigne, aucune relance')
+
+  const status = await host.ready(PROJECT, undefined, undefined, true)
+  assert.equal(FakeSession.opens, 2, 'une seule nouvelle CLI')
+  assert.equal(status.pid, opened[1]?.pid)
+  assert.equal(status.threadFed, false, 'le fil sera rejoué dans la nouvelle')
+})
+
 test('ready() prépare la session du projet sans écrire de prompt', async () => {
   FakeSession.opens = 0
   const opened: FakeSession[] = []
@@ -544,4 +590,207 @@ test('stop() ferme toutes les sessions et rend un compte rendu par session', asy
   assert.deepEqual(opened.map(s => s.alive), [false, false])
   assert.deepEqual(host.statuses(), [])
   assert.equal(host.aliveCount(), 0)
+})
+
+/** Horloge manuelle : le reaper ne dépend pas d’une attente réelle. */
+function manualClock(start = 1_000_000): { now: () => number; advance: (ms: number) => void } {
+  let at = start
+  return {
+    now: () => at,
+    advance: (ms: number) => {
+      at += ms
+    },
+  }
+}
+
+test('une session sans tour est fermée après le délai d’inactivité', async () => {
+  FakeSession.opens = 0
+  const opened: FakeSession[] = []
+  const closerPids: number[] = []
+  const time = manualClock()
+  const host = new SessionHost(
+    async dir => {
+      const session = new FakeSession(dir, p => p)
+      opened.push(session)
+      return session
+    },
+    fakeSettings(),
+    { onIdleClose: status => closerPids.push(status.pid) },
+    { idleMs: 60_000, now: time.now },
+  )
+
+  await host.ready(PROJECT)
+  time.advance(59_999)
+  assert.deepEqual(host.closeIdle(), [], 'avant l’échéance, rien ne bouge')
+  assert.equal(host.aliveCount(), 1)
+
+  time.advance(1)
+  const stopped = host.closeIdle()
+  assert.deepEqual(stopped.map(status => status.pid), [opened[0]?.pid])
+  assert.deepEqual(closerPids, [opened[0]?.pid])
+  assert.equal(opened[0]?.alive, false)
+  assert.equal(host.aliveCount(), 0)
+  assert.deepEqual(host.statuses(), [])
+})
+
+test('un tour récent repousse la fermeture d’inactivité', async () => {
+  FakeSession.opens = 0
+  const time = manualClock()
+  const host = new SessionHost(
+    async dir => new FakeSession(dir, p => p),
+    fakeSettings(),
+    {},
+    { idleMs: 60_000, now: time.now },
+  )
+
+  await host.ready(PROJECT)
+  time.advance(30_000)
+  await host.use(PROJECT, session => session.send('un', () => {}))
+  time.advance(30_000)
+  assert.deepEqual(host.closeIdle(), [], 'le tour vient de finir')
+  assert.equal(host.aliveCount(), 1)
+
+  time.advance(30_000)
+  assert.equal(host.closeIdle().length, 1)
+})
+
+test('un tour en cours n’est jamais fermé, même après le délai', async () => {
+  FakeSession.opens = 0
+  const time = manualClock()
+  let release: () => void = () => {}
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const host = new SessionHost(
+    async dir => new FakeSession(dir, p => p),
+    fakeSettings(),
+    {},
+    { idleMs: 60_000, now: time.now },
+  )
+
+  const running = host.use(PROJECT, async session => {
+    await gate
+    return session.send('long', () => {})
+  })
+  await delay(20)
+  time.advance(120_000)
+  assert.deepEqual(host.closeIdle(), [], 'le tour est encore en cours')
+  assert.equal(host.aliveCount(), 1)
+
+  release()
+  await running
+  assert.deepEqual(host.closeIdle(), [], 'le tour vient de finir')
+  time.advance(60_000)
+  assert.equal(host.closeIdle().length, 1)
+})
+
+test('seules les sessions sans tour récent sont fermées', async () => {
+  FakeSession.opens = 0
+  const time = manualClock()
+  const host = new SessionHost(
+    async dir => new FakeSession(dir, p => p),
+    fakeSettings(),
+    {},
+    { idleMs: 60_000, now: time.now },
+  )
+
+  await host.ready(PROJECT)
+  await host.ready(OTHER)
+  time.advance(45_000)
+  await host.use(OTHER, session => session.send('encore', () => {}))
+  time.advance(15_000)
+
+  assert.deepEqual(host.closeIdle().map(status => status.projectDir), [PROJECT])
+  assert.deepEqual(host.statuses().map(status => status.projectDir), [OTHER])
+
+  time.advance(60_000)
+  assert.deepEqual(host.closeIdle().map(status => status.projectDir), [OTHER])
+})
+
+test('une lecture de quota ne repousse pas la fermeture', async () => {
+  FakeSession.opens = 0
+  const time = manualClock()
+  const host = new SessionHost(
+    async dir => new FakeSession(dir, p => p),
+    fakeSettings(),
+    {},
+    { idleMs: 60_000, now: time.now },
+  )
+
+  await host.ready(PROJECT)
+  time.advance(59_000)
+  assert.equal(await host.useExisting(PROJECT, async () => 'lu'), 'lu')
+  time.advance(1_000)
+  assert.equal(host.closeIdle().length, 1, 'une lecture ne compte pas comme un tour')
+})
+
+test('un arrêt raté garde la session et ne réessaie qu’après un nouveau délai', async () => {
+  FakeSession.opens = 0
+  const events: Array<{ pid: number; remaining: boolean }> = []
+  const time = manualClock()
+  const host = new SessionHost(
+    async dir => new StuckSession(dir, p => p),
+    fakeSettings(),
+    { onIdleClose: (status, stopped) => events.push({ pid: status.pid, remaining: stopped.remaining }) },
+    { idleMs: 60_000, now: time.now },
+  )
+
+  await host.ready(PROJECT)
+  time.advance(60_000)
+  assert.deepEqual(host.closeIdle(), [], 'le processus a survécu')
+  assert.equal(events.length, 1)
+  assert.equal(events[0]?.pid, host.status()?.pid)
+  assert.equal(events[0]?.remaining, true)
+  assert.equal(host.aliveCount(), 1, 'le processus vivant reste suivi')
+
+  assert.deepEqual(host.closeIdle(), [], 'pas de martèlement pendant le nouveau délai')
+  time.advance(60_000)
+  assert.deepEqual(host.closeIdle(), [])
+  assert.equal(events.length, 2, 'une nouvelle tentative après un délai complet')
+})
+
+test('le minuteur de veille ferme les sessions inactives et s’arrête avec le host', async () => {
+  FakeSession.opens = 0
+  const time = manualClock()
+  const scheduled: { run: (() => void) | null } = { run: null }
+  let cancelled = 0
+  const host = new SessionHost(
+    async dir => new FakeSession(dir, p => p),
+    fakeSettings(),
+    {},
+    {
+      idleMs: 60_000,
+      now: time.now,
+      schedule: run => {
+        scheduled.run = run
+        return () => {
+          cancelled += 1
+        }
+      },
+    },
+  )
+
+  await host.ready(PROJECT)
+  time.advance(60_000)
+  scheduled.run?.()
+  assert.equal(host.aliveCount(), 0)
+
+  host.stop()
+  assert.equal(cancelled, 1, 'le minuteur est arrêté avec les sessions')
+})
+
+test('idleMs à 0 laisse les sessions ouvertes', async () => {
+  FakeSession.opens = 0
+  const time = manualClock()
+  const host = new SessionHost(
+    async dir => new FakeSession(dir, p => p),
+    fakeSettings(),
+    {},
+    { idleMs: 0, now: time.now },
+  )
+
+  await host.ready(PROJECT)
+  time.advance(24 * 60 * 60_000)
+  assert.deepEqual(host.closeIdle(), [])
+  assert.equal(host.aliveCount(), 1)
 })

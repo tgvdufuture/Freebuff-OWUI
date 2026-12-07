@@ -485,7 +485,9 @@ test('une conversation sans dossier de projet est importée sous « sans projet 
   const profile = profileDir()
   writeLegacyChat(profile, '2026-08-14T11-13-23.570Z', {
     entries: [user('Salut'), ai('Bonjour')],
-    runState: { sessionState: { fileContext: { projectRoot: 'D:\\' } } },
+    runState: {
+      sessionState: { fileContext: { projectRoot: process.platform === 'win32' ? 'D:\\' : '/' } },
+    },
   })
   const client = new FakeOwui()
   const dataFile = path.join(mkdtempSync(path.join(os.tmpdir(), 'fb-store-')), 'imports.json')

@@ -3,7 +3,9 @@ import test from 'node:test'
 import {
   ScreenBuffer,
   SCREEN_CAP,
+  WHEEL_DOWN,
   classifyRefusal,
+  modelPanelVisible,
   parseQuota,
   parseSessionLeft,
   quotaMatchCount,
@@ -30,6 +32,12 @@ test('un quota non nul n’est pas épuisé', () => {
 test('un écran sans quota ne produit pas de faux positif', () => {
   const view = parseQuota('Chat: New chat · /model to change')
   assert.deepEqual(view, { found: false, remainingHours: null, totalHours: null, exhausted: false })
+})
+
+test('le sélecteur /model se reconnaît, et le quota est atteint à la molette', () => {
+  assert.equal(modelPanelVisible('↑↓ choose model · Tab reasoning · Enter select'), true)
+  assert.equal(modelPanelVisible('Chat: New chat · /model to change'), false)
+  assert.equal(WHEEL_DOWN, '\x1b[<65;60;20M')
 })
 
 test('le panneau /model donne le quota courant (« hours daily »)', () => {

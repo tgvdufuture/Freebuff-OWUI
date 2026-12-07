@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { resolveFreebuffBin } from './freebuff/profiles.ts'
+import { DEFAULT_QUOTA_REFRESH_MS } from './freebuff/quota-cache.ts'
 
 const projectRoot = process.cwd()
 const dataDir = process.env.BRIDGE_DATA_DIR ?? path.join(projectRoot, 'data')
@@ -78,6 +79,21 @@ export function importIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_IMPORT_INTERVAL_MS
 }
 
+/**
+ * Cycle de mesure des quotas : 30 min par défaut (PRD comptes §3.6).
+ *
+ * `0` le désactive : le pont ne lance alors aucune TUI tout seul. La valeur
+ * est lue au démarrage, comme les autres intervalles.
+ */
+export function quotaRefreshMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.BRIDGE_QUOTA_REFRESH_MS
+  if (raw === undefined || raw.trim() === '') return DEFAULT_QUOTA_REFRESH_MS
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0
+    ? Math.floor(parsed)
+    : DEFAULT_QUOTA_REFRESH_MS
+}
+
 /** Sessions vivantes simultanées par défaut, PAR COMPTE (une par projet, mesuré en S12). */
 const DEFAULT_SESSION_LIMIT = 3
 
@@ -91,6 +107,25 @@ export function sessionLimit(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.BRIDGE_MAX_SESSIONS
   const parsed = raw === undefined ? Number.NaN : Number(raw)
   return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_SESSION_LIMIT
+}
+
+/** Délai par défaut sans tour avant de fermer une CLI : 30 min. */
+const DEFAULT_SESSION_IDLE_MS = 30 * 60_000
+
+/**
+ * Ferme une CLI restée sans tour depuis ce délai pour rendre son slot Freebuff
+ * (limite CLI + Desktop). `0` désactive la fermeture automatique.
+ *
+ * Une valeur absente ou invalide retombe sur 30 min : `NaN` ne fermerait
+ * jamais rien, donc autant ne pas la laisser passer.
+ */
+export function sessionIdleMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.BRIDGE_SESSION_IDLE_MS
+  if (raw === undefined || raw.trim() === '') return DEFAULT_SESSION_IDLE_MS
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0
+    ? Math.floor(parsed)
+    : DEFAULT_SESSION_IDLE_MS
 }
 
 export const config = {
@@ -116,6 +151,13 @@ export const config = {
    * de plus sans que personne ne l'ait demandé.
    */
   maxSessions: sessionLimit(),
+
+  /**
+   * Fermeture d'une CLI sans tour depuis `BRIDGE_SESSION_IDLE_MS` (30 min par
+   * défaut, `0` désactive). Un `freebuff.exe` resté ouvert occupe une session
+   * Freebuff même s'il n'a jamais reçu de message.
+   */
+  sessionIdleMs: sessionIdleMs(),
 
   /**
    * Délai avant d'afficher un indicateur d'activité dans le flux SSE.
@@ -154,6 +196,13 @@ export const config = {
    * désactive : le pont ne lit alors plus les transcripts tout seul.
    */
   importIntervalMs: importIntervalMs(),
+
+  /**
+   * Cycle de mesure des quotas (30 min par défaut, `0` désactive). Le cycle
+   * démarre au lancement réel du pont : mesurer les comptes sans qu'on le
+   * demande consommerait des TUI en arrière-plan.
+   */
+  quotaRefreshMs: quotaRefreshMs(),
 
   /**
    * Points de départ du sélecteur de projet, et bases de recherche du nom de

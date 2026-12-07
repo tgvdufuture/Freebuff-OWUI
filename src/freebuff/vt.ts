@@ -36,6 +36,10 @@ export class ScreenView {
     })
   }
 
+  dispose(): void {
+    this.term.dispose()
+  }
+
   /** Toutes les lignes connues, du haut du journal à la dernière écrite. */
   lines(): ScreenLine[] {
     const buffer = this.term.buffer.active

@@ -8,12 +8,21 @@
  *
  * Usage : `node src/freebuff/quota-probe.ts <profileDir> <cwd>`
  * Aucun prompt n'est écrit : une TUI lancée puis refermée ne consomme rien.
+ * Le bandeau d'accueil ne porte plus le quota : la sonde ouvre `/model`, fait
+ * défiler le panneau à la molette jusqu'au pied « hours daily », puis annule.
  */
 import fs from 'node:fs'
 import * as pty from 'node-pty'
 import { killTree } from './kill.ts'
 import { resolveFreebuffBin } from './profiles.ts'
-import { ScreenBuffer, classifyRefusal, parseQuota } from './screen.ts'
+import {
+  ScreenBuffer,
+  WHEEL_DOWN,
+  classifyRefusal,
+  modelPanelVisible,
+  parseQuota,
+  quotaMatchCount,
+} from './screen.ts'
 
 // L'erreur de ConPTY arrive à la fermeture : elle ne doit pas transformer une
 // lecture réussie en échec.
@@ -36,7 +45,10 @@ const BIN = resolveFreebuffBin(profileDir ?? '')
  * Couper à 15 s faisait passer un compte sain pour illisible.
  */
 const WAIT_MS = 45_000
+const BOOT_WAIT_MS = 30_000
 const POLL_MS = 400
+const MODEL_GAP_MS = 900
+const WHEEL_GAP_MS = 60
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -61,10 +73,31 @@ term.onExit(() => {
   exited = true
 })
 
+// La TUI est prête quand son pied propose `/model to change`. Avant, la
+// commande partirait dans le vide ou dans le champ de saisie d'un écran encore
+// en cours de connexion.
 const deadline = Date.now() + WAIT_MS
-let quota = parseQuota(screen.value)
-while (!quota.found && !exited && Date.now() < deadline) {
+const bootDeadline = Math.min(Date.now() + BOOT_WAIT_MS, deadline)
+while (!exited && Date.now() < bootDeadline && !/\/model to change/i.test(screen.value)) {
   await sleep(POLL_MS)
+}
+
+let quota = parseQuota(screen.value)
+const before = quotaMatchCount(screen.value)
+if (!exited && /\/model to change/i.test(screen.value)) {
+  // `/model` ouvre le sélecteur. Le quota n'est pas dans l'écran d'accueil :
+  // il faut le faire défiler jusqu'en bas, sinon `parseQuota` ne voit que
+  // l'ancien bandeau (ou rien du tout sur les versions récentes).
+  term.write('/model')
+  await sleep(MODEL_GAP_MS)
+  term.write('\r')
+
+  while (!exited && Date.now() < deadline) {
+    quota = parseQuota(screen.value)
+    if (quota.found && quotaMatchCount(screen.value) > before) break
+    if (modelPanelVisible(screen.value)) term.write(WHEEL_DOWN)
+    await sleep(WHEEL_GAP_MS)
+  }
   quota = parseQuota(screen.value)
 }
 

@@ -226,6 +226,32 @@ test('chaque suite proposée devient un lien, et le clic envoie le prompt du CLI
   await app.close()
 })
 
+test('un chat Pi reçoit ses suites en clair : aucun lien ne les enverrait', async () => {
+  reset()
+  const app = makeApp()
+  await bind(app, 'orca-pi-suites')
+
+  const content = await turn(app, 'orca-pi-suites')
+  assert.equal(linksOf(content).length, 0, 'un lien ouvrirait le navigateur, pas le chat')
+  // Le prompt exact reste copiable, sinon le libellé seul ne dit pas quoi envoyer.
+  for (const followup of FOLLOWUPS) {
+    assert.ok(content.includes(followup.prompt), `prompt absent : ${followup.prompt}`)
+  }
+
+  // Le panneau Orca connaît le dossier du workspace, pas l'id du chat.
+  const listed = await app.inject({
+    method: 'GET',
+    url: `/api/followups?project=${encodeURIComponent(ALPHA)}`,
+  })
+  assert.equal(listed.statusCode, 200)
+  assert.deepEqual(
+    (JSON.parse(listed.body) as { items: unknown }).items,
+    FOLLOWUPS.map(item => ({ label: item.label, prompt: item.prompt })),
+  )
+
+  await app.close()
+})
+
 test('une régénération après redémarrage relit la réponse dans le transcript', async () => {
   reset()
   const bindings = path.join(dataDir, 'bindings-replay.json')

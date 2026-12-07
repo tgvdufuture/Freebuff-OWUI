@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   MAX_PROMPT_CHARS,
   cliFailure,
+  followupsFromMarkdown,
   parseTranscript,
   promptFinishedSince,
   sanitizePrompt,
@@ -111,7 +112,7 @@ test('réflexion et outil qui se suivent forment UN bloc « Travail » replié',
   // la réflexion s'y replie à son tour, et la réponse reste seule visible.
   assert.equal(
     stepsMarkdown(steps),
-    '<details>\n<summary>🔧 Travail · 🧠 je cherche</summary>\n\n<details>\n<summary>🧠 je cherche</summary>\n\nje cherche\n\n</details>\n\n🔧 **list_directory** — `src`\n\n</details>\n\nVoici la réponse.',
+    '<details>\n<summary>Travail · Réflexion · je cherche</summary>\n\n<details>\n<summary>Réflexion · je cherche</summary>\n\nje cherche\n\n</details>\n\n**list_directory** — `src`\n\n</details>\n\nVoici la réponse.',
   )
   // En flux, la réflexion en cours est RETENUE : son texte finirait dans un
   // titre, et un titre déjà parti ne peut plus s'allonger.
@@ -120,7 +121,7 @@ test('réflexion et outil qui se suivent forment UN bloc « Travail » replié',
   // balise fermante de bloc (le delta suivant n'a qu'à ajouter).
   assert.equal(
     stepsMarkdown(steps.slice(0, 2), true),
-    '<details>\n<summary>🔧 Travail · 🧠 je cherche</summary>\n\n<details>\n<summary>🧠 je cherche</summary>\n\nje cherche\n\n</details>\n\n🔧 **list_directory** — `src`',
+    '<details>\n<summary>Travail · Réflexion · je cherche</summary>\n\n<details>\n<summary>Réflexion · je cherche</summary>\n\nje cherche\n\n</details>\n\n**list_directory** — `src`',
   )
   // La réponse referme le bloc ; le rendu final prolonge ce qui est déjà parti.
   assert.equal(stepsMarkdown(steps, true), stepsMarkdown(steps, false))
@@ -130,11 +131,11 @@ test('réflexion et outil qui se suivent forment UN bloc « Travail » replié',
 test('une étape isolée forme un bloc comme une suite : sa forme ne bouge pas si une autre arrive', () => {
   assert.equal(
     stepsMarkdown([{ kind: 'tool', name: 'read_files', detail: 'a.ts' }]),
-    '<details>\n<summary>🔧 Travail · 🔧 read_files — a.ts</summary>\n\n🔧 **read_files** — `a.ts`\n\n</details>',
+    '<details>\n<summary>Travail · read_files — a.ts</summary>\n\n**read_files** — `a.ts`\n\n</details>',
   )
   assert.equal(
     stepsMarkdown([{ kind: 'reasoning', text: 'je réfléchis' }]),
-    '<details>\n<summary>🔧 Travail · 🧠 je réfléchis</summary>\n\n<details>\n<summary>🧠 je réfléchis</summary>\n\nje réfléchis\n\n</details>\n\n</details>',
+    '<details>\n<summary>Travail · Réflexion · je réfléchis</summary>\n\n<details>\n<summary>Réflexion · je réfléchis</summary>\n\nje réfléchis\n\n</details>\n\n</details>',
   )
   // Un seul appel parti en flux, puis rejoint par un second : le premier delta
   // reste un préfixe exact du suivant (le contraire bloquait tout le flux).
@@ -160,7 +161,7 @@ test('une réponse coupe le travail en deux blocs, dans l’ordre', () => {
   ]
   const markdown = stepsMarkdown(steps)
 
-  assert.equal(markdown.match(/<summary>🔧 Travail · /g)?.length, 2)
+  assert.equal(markdown.match(/<summary>Travail · /g)?.length, 2)
   assert.ok(markdown.indexOf('b.ts') < markdown.indexOf('Je corrige.'))
   assert.ok(markdown.indexOf('Je corrige.') < markdown.indexOf('str_replace'))
   assert.ok(markdown.indexOf('str_replace') < markdown.indexOf('C’est corrigé.'))
@@ -191,8 +192,39 @@ test('une réflexion repliée garde son début dans le titre et son texte entier
   const long = 'a'.repeat(200)
   const markdown = stepsMarkdown([{ kind: 'reasoning', text: long }])
 
-  assert.ok(markdown.includes(`<summary>🧠 ${'a'.repeat(59)}…</summary>`), 'le titre porte l’aperçu borné')
+  assert.ok(markdown.includes(`<summary>Réflexion · ${'a'.repeat(59)}…</summary>`), 'le titre porte l’aperçu borné')
   assert.ok(markdown.includes(long), 'la réflexion complète reste dépliable')
+})
+
+test('les suites se relisent dans la réponse archivée, qui est aplatie', () => {
+  // L'archive garde la partie visible, sur une seule ligne.
+  const answer =
+    'Voici la réponse. **Corriger la doc** — `Mets à jour la doc` **Tester** — `Ajoute un test`'
+  assert.deepEqual(followupsFromMarkdown(answer), [
+    { label: 'Corriger la doc', prompt: 'Mets à jour la doc' },
+    { label: 'Tester', prompt: 'Ajoute un test' },
+  ])
+
+  // Une paire gras+code au milieu du texte n'est pas une suite : seules les
+  // lignes collées en fin de tour en forment une.
+  assert.deepEqual(
+    followupsFromMarkdown(
+      'Le fichier **a.ts** — `src/a.ts` est corrigé. Ensuite : **Corriger la doc** — `Mets à jour la doc`',
+    ),
+    [{ label: 'Corriger la doc', prompt: 'Mets à jour la doc' }],
+  )
+  assert.deepEqual(followupsFromMarkdown('rien à proposer'), [])
+})
+
+test('le tour rendu ne porte aucun emoji : les libellés sont en clair', () => {
+  const markdown = stepsMarkdown([
+    { kind: 'reasoning', text: 'je cherche' },
+    { kind: 'tool', name: 'read_files', detail: 'a.ts' },
+    { kind: 'text', text: 'Voici la réponse.' },
+    { kind: 'followups', items: [{ label: 'Tester', prompt: 'Ajoute un test' }] },
+  ])
+
+  assert.doesNotMatch(markdown, /\p{Extended_Pictographic}/u)
 })
 
 test('le titre d’un bloc ne bouge pas quand une étape s’ajoute', () => {
@@ -358,7 +390,10 @@ test('chaque suite proposée devient un lien porteur du prompt du CLI', () => {
   assert.match(markdown, /\[Corriger la doc\]\(http:\/\/127\.0\.0\.1:7799\/a\/prompt\?t=1\)/)
   assert.match(markdown, /\[Ajoute un test\]\(http:\/\/127\.0\.0\.1:7799\/a\/prompt\?t=2\)/)
   assert.ok(!markdown.includes('Mets à jour la doc]('), 'le prompt ne sert pas de libellé')
-  assert.ok(markdown.indexOf('Voici la réponse.') < markdown.indexOf('🔧'), 'les liens suivent la réponse')
+  assert.ok(
+    markdown.indexOf('Voici la réponse.') < markdown.indexOf('[Corriger la doc]('),
+    'les liens suivent la réponse',
+  )
 })
 
 const FOLLOWUP_STEPS = [
@@ -385,8 +420,8 @@ test('les liens d’un tour sont identiques en flux et au rendu final', () => {
 
 test('sans constructeur de lien, les suggestions restent lisibles et sans lien mort', () => {
   const plain = stepsMarkdown(FOLLOWUP_STEPS)
-  assert.match(plain, /🔧 \*\*suggest_followups\*\* — Corriger la doc/)
-  assert.match(plain, /— Tester/)
+  assert.match(plain, /\*\*Corriger la doc\*\* — `Mets à jour la doc`/)
+  assert.match(plain, /\*\*Tester\*\* — `Ajoute un test`/)
   assert.ok(!plain.includes(']('), 'aucun lien quand il n’y en a pas')
 })
 

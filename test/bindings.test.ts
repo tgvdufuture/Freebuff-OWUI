@@ -7,6 +7,13 @@ import { Bindings, PENDING_TTL_MS, normalizeProjectPath } from '../src/bindings.
 
 const alwaysDir = () => true
 
+/** Un chemin « D:/… » n'a de sens que sous Windows ; ailleurs, on reste POSIX. */
+const win = process.platform === 'win32'
+const CODE_ROOT = win ? 'D:/code' : '/tmp/fb-code'
+
+/** Forme écrite par `normalizeProjectPath` : absolue, en « / ». */
+const stored = (value: string): string => path.resolve(value).replace(/\\/g, '/')
+
 function bindingsFile(): string {
   return path.join(mkdtempSync(path.join(os.tmpdir(), 'fb-bindings-')), 'bindings.json')
 }
@@ -27,8 +34,9 @@ test('un binding écrit hors du pont est relu sans redémarrer', () => {
 })
 
 test('un chemin absolu existant est accepté et normalisé', () => {
-  const verdict = normalizeProjectPath('D:\\code\\mon-projet\\', alwaysDir)
-  assert.deepEqual(verdict, { ok: true, path: 'D:/code/mon-projet' })
+  const input = win ? 'D:\\code\\mon-projet\\' : '/tmp/fb-code/mon-projet/'
+  const verdict = normalizeProjectPath(input, alwaysDir)
+  assert.deepEqual(verdict, { ok: true, path: stored(input) })
 })
 
 test('un chemin relatif est refusé', () => {
@@ -44,8 +52,9 @@ test('un chemin contenant « .. » est refusé même s’il reste sous la racine
 })
 
 test('un chemin hors de D:/code est accepté', () => {
-  const verdict = normalizeProjectPath('D:/autre/projet', alwaysDir)
-  assert.deepEqual(verdict, { ok: true, path: 'D:/autre/projet' })
+  const input = win ? 'D:/autre/projet' : '/autre/projet'
+  const verdict = normalizeProjectPath(input, alwaysDir)
+  assert.deepEqual(verdict, { ok: true, path: stored(input) })
 })
 
 test('un dossier inexistant est refusé', () => {
@@ -61,9 +70,10 @@ test('un chemin vide ou non textuel est refusé', () => {
 })
 
 test('les guillemets autour d’un chemin collé sont tolérés', () => {
-  assert.deepEqual(normalizeProjectPath('"D:/code/alpha"', alwaysDir), {
+  const input = `${CODE_ROOT}/alpha`
+  assert.deepEqual(normalizeProjectPath(`"${input}"`, alwaysDir), {
     ok: true,
-    path: 'D:/code/alpha',
+    path: stored(input),
   })
 })
 
@@ -73,14 +83,14 @@ test('un binding est relu après redémarrage et expose les projets récents', (
 
   const first = new Bindings(file)
   assert.equal(first.count(), 0)
-  first.set('chat-1', 'D:/code/alpha')
-  first.set('chat-2', 'D:/code/beta')
-  first.set('chat-3', 'D:/code/alpha')
+  first.set('chat-1', `${CODE_ROOT}/alpha`)
+  first.set('chat-2', `${CODE_ROOT}/beta`)
+  first.set('chat-3', `${CODE_ROOT}/alpha`)
 
   const reloaded = new Bindings(file)
-  assert.equal(reloaded.get('chat-1'), 'D:/code/alpha')
+  assert.equal(reloaded.get('chat-1'), `${CODE_ROOT}/alpha`)
   assert.equal(reloaded.get('inconnu'), null)
-  assert.deepEqual(reloaded.recent(), ['D:/code/alpha', 'D:/code/beta'])
+  assert.deepEqual(reloaded.recent(), [`${CODE_ROOT}/alpha`, `${CODE_ROOT}/beta`])
   assert.equal(reloaded.readError, null)
 })
 

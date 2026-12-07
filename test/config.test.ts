@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { captureEnabled, sessionLimit } from '../src/config.ts'
+import { captureEnabled, sessionIdleMs, sessionLimit } from '../src/config.ts'
 
 test('la capture est active pour le harnais S0 (stub par défaut)', () => {
   assert.equal(captureEnabled({}), true)
@@ -29,4 +29,15 @@ test('une limite absurde retombe sur 3 plutôt que de tout autoriser', () => {
   assert.equal(sessionLimit({ BRIDGE_MAX_SESSIONS: '0' }), 3)
   assert.equal(sessionLimit({ BRIDGE_MAX_SESSIONS: '-1' }), 3)
   assert.equal(sessionLimit({ BRIDGE_MAX_SESSIONS: '2.5' }), 3)
+})
+
+test('les sessions inactives se ferment après 30 min par défaut', () => {
+  assert.equal(sessionIdleMs({}), 30 * 60_000)
+  assert.equal(sessionIdleMs({ BRIDGE_SESSION_IDLE_MS: '600000' }), 600_000)
+})
+
+test('BRIDGE_SESSION_IDLE_MS=0 désactive la fermeture ; une valeur absurde retombe sur 30 min', () => {
+  assert.equal(sessionIdleMs({ BRIDGE_SESSION_IDLE_MS: '0' }), 0)
+  assert.equal(sessionIdleMs({ BRIDGE_SESSION_IDLE_MS: 'abc' }), 30 * 60_000)
+  assert.equal(sessionIdleMs({ BRIDGE_SESSION_IDLE_MS: '-5' }), 30 * 60_000)
 })

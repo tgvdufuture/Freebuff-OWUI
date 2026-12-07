@@ -51,6 +51,18 @@ test('un contenu en blocs texte est lu comme le texte équivalent', () => {
   assert.deepEqual(blocks, plain)
 })
 
+test('une image différente n’est pas la même consigne', () => {
+  const png = (data: string) => [
+    { type: 'text', text: 'regarde' },
+    { type: 'image_url', image_url: { url: `data:image/png;base64,${data}` } },
+  ]
+  const first = threadSignatures([user(png('AAAA'))])
+  const second = threadSignatures([user(png('BBBB'))])
+
+  assert.notDeepEqual(first, second)
+  assert.equal(compareThread(first, second), 'diverged')
+})
+
 test('sans tour enregistré, la requête est nouvelle', () => {
   const incoming = threadSignatures([user('bonjour')])
   assert.equal(compareThread(null, incoming), 'new')

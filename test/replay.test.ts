@@ -44,9 +44,13 @@ test('les messages non lisibles ou non conversationnels sont écartés', () => {
     { role: 'system', content: 'consigne système' },
     { role: 'user', content: '  ' },
     { role: 'user', content: 'vraie consigne' },
+    { role: 'assistant', content: 'réponse' },
     { role: 'user', content: 'maintenant' },
   ])
-  assert.deepEqual(turns, [{ role: 'user', text: 'vraie consigne' }])
+  assert.deepEqual(turns, [
+    { role: 'user', text: 'vraie consigne' },
+    { role: 'assistant', text: 'réponse' },
+  ])
 })
 
 test('sans tour antérieur, aucun contexte n’est inventé', () => {
@@ -103,4 +107,22 @@ test('un tour très long est borné, jamais recopié entier', () => {
   assert.ok(replayed !== null)
   assert.ok(!replayed.includes(long), 'le tour est coupé')
   assert.match(replayed, /…/)
+})
+
+test('deux messages consécutifs de fin de fil ne sont pas rejoués en contexte', () => {
+  const replayed = promptWithContext(
+    'Second envoi.',
+    [
+      { role: 'user', content: 'Premier échange.' },
+      { role: 'assistant', content: 'Réponse au premier échange.' },
+      { role: 'user', content: 'Premier envoi.' },
+      { role: 'user', content: 'Second envoi.' },
+    ],
+    MAX,
+  )
+
+  assert.ok(replayed !== null)
+  assert.match(replayed, /Premier échange\./, 'le passé reste en contexte')
+  assert.doesNotMatch(replayed, /Utilisateur : Premier envoi\./, 'la consigne en cours n’est pas du passé')
+  assert.ok(replayed.endsWith('Consigne à traiter maintenant : Second envoi.'))
 })

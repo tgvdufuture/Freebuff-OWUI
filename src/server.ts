@@ -7,6 +7,14 @@ import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify'
 import { Bindings, normalizeProjectPath } from './bindings.ts'
 import { config } from './config.ts'
 import {
+  AccountStore,
+  accountRecord,
+  displayProfilePath,
+  isPiChatId,
+  workspaceKey,
+  type AccountSource,
+} from './freebuff/accounts.ts'
+import {
   conversationDir,
   hasAgentContent,
   isConversationRef,
@@ -48,15 +56,28 @@ import {
 } from './freebuff/ask.ts'
 import { isNewProjectModel, listExposedModels, modelCost, resolveModelChoice } from './models.ts'
 import {
+  imageOnlyPrompt,
+  imagesOf,
+  promptWithImages,
+  saveImages,
+  type ImageAttachment,
+  type SavedImage,
+} from './freebuff/attachments.ts'
+import { ChatArchive, contextFromArchive, type ArchivedTurn } from './freebuff/chat-archive.ts'
+import {
   discoverProfiles,
   mergeProfileReport,
   parseProfileReport,
+  probeProfile,
   profileKey,
   profilesFile,
   resolveFreebuffBin,
+  writeProfileReport,
+  type ProfileQuota,
   type ProfileReading,
   type ProfileReport,
 } from './freebuff/profiles.ts'
+import { ProfileQuotaCache } from './freebuff/quota-cache.ts'
 import { probeQuota } from './freebuff/quota.ts'
 import {
   DEFAULT_ARCHIVE_MODEL,
@@ -72,13 +93,14 @@ import { compareThread, threadSignatures, waitsForInstruction } from './signatur
 import { signActionToken, verifyActionToken } from './freebuff/action-token.ts'
 import {
   MAX_PROMPT_CHARS,
+  followupsFromMarkdown,
   parseTranscript,
   stepsMarkdown,
   turnComplete,
   turnSteps,
   type FollowupUrl,
 } from './freebuff/transcript.ts'
-import { promptWithContext } from './freebuff/replay.ts'
+import { priorTurns, promptWithContext } from './freebuff/replay.ts'
 import { TurnLog, recordOf } from './freebuff/turns.ts'
 import { Notifier, windowsToastSender, type Toast } from './freebuff/notify.ts'
 import type { AgentSession, TurnFinish, TurnResult } from './freebuff/session.ts'
@@ -245,17 +267,35 @@ function cardReply(
   return reply
 }
 
+/**
+ * Les messages `user` consécutifs en fin de fil.
+ *
+ * Deux envois rapprochés peuvent arriver dans une seule requête, sans réponse
+ * de l'agent entre les deux (message écrit pendant que le précédent tour
+ * travaillait). La CLI ne doit pas recevoir que le dernier : sa consigne est
+ * l'ensemble, sinon le premier message est perdu.
+ */
+function trailingUserMessages(messages: ChatMessage[]): ChatMessage[] {
+  let end = messages.length - 1
+  while (end >= 0 && messages[end]?.role !== 'user') end--
+  if (end < 0) return []
+  let start = end
+  while (start > 0 && messages[start - 1]?.role === 'user') start--
+  return messages.slice(start, end + 1)
+}
+
+/** Les images de la ou des consignes finales, dans l'ordre. */
+function trailingUserImages(messages: ChatMessage[]): ImageAttachment[] {
+  return trailingUserMessages(messages).flatMap(message => imagesOf(message.content))
+}
+
 function lastUserText(messages: ChatMessage[]): string {
-  const last = [...messages].reverse().find(m => m.role === 'user')
-  if (!last) return ''
-  if (typeof last.content === 'string') return last.content
-  if (Array.isArray(last.content)) {
-    return last.content
-      .map(part => (typeof part === 'object' && part !== null && 'text' in part ? String((part as { text: unknown }).text) : ''))
-      .filter(Boolean)
-      .join('\n')
-  }
-  return ''
+  const trailing = trailingUserMessages(messages)
+  const texts = trailing.map(message => textOf(message.content)).filter(text => text.trim() !== '')
+  if (texts.length > 0) return texts.join('\n\n')
+  // Message fait uniquement d'une image : la consigne ne peut pas être vide,
+  // sinon le tour serait refusé avant même d'écrire le fichier.
+  return imageOnlyPrompt(trailing.flatMap(message => imagesOf(message.content)))
 }
 
 function diagnosticText(input: {
@@ -598,7 +638,7 @@ function recoverInChat(input: {
 
   const when =
     picked.updatedAt === null ? '' : ` — écrite le ${new Date(picked.updatedAt).toLocaleString('fr-FR')}`
-  const cut = picked.output.error === null ? '' : `\n\n> ⚠️ Tour coupé : ${picked.output.error}`
+  const cut = picked.output.error === null ? '' : `\n\n> Tour coupé : ${picked.output.error}`
   const rendered = renderAgentOutput(picked.output, RECOVER_MAX_CHARS)
 
   return {
@@ -713,6 +753,14 @@ async function projectFromOwuiFolder(chatId: string): Promise<string | null> {
  * Tout autre modèle sur un chat non lié est refusé, sauf quand OWUI dit dans
  * quel dossier de projet importé il a été créé (`folder_id`).
  */
+/**
+ * Mémoire de conversation, par chat, sur disque.
+ *
+ * Une CLI neuve ne connaît pas le fil : on lui rejoue ce fichier. Il survit au
+ * redémarrage du pont, à une bascule de compte et à une modification du pont.
+ */
+const chatArchive = new ChatArchive(path.join(config.dataDir, 'chat-context'))
+
 async function chatThroughBinding(
   host: SessionHost,
   bindings: Bindings,
@@ -727,6 +775,15 @@ async function chatThroughBinding(
     prompt: string
     messages: ChatMessage[]
     chatId: string | null
+    /** Compte du chat : la session naît sur ce compte, pas sur le global. */
+    account: string
+    /**
+     * Rotation automatique sur `quota_exhausted`, ou `null`.
+     *
+     * Rend le compte de repli, et le retient pour ce chat. Jamais pour un chat
+     * OpenWebUI sans compte par chat.
+     */
+    rotation: ((from: string) => string | null) | null
     /** Le client sait dessiner la carte `ask_user` (OpenWebUI récent). */
     askTool: boolean
     /** Réponse à la carte précédente, livrée en message `tool`. */
@@ -857,6 +914,10 @@ async function chatThroughBinding(
           chatId: input.chatId,
           projectPath: bound,
           choice: resolveModelChoice(input.model, profileDir),
+          account: profileDir,
+          // Une réponse à une question poursuit le tour : aucune rotation.
+          rotation: null,
+          resolveChoice: account => resolveModelChoice(input.model, account),
           signatures: threadSignatures(input.messages),
           askTool: input.askTool,
           // Une réponse à une question poursuit le tour en cours : elle ne
@@ -924,7 +985,9 @@ async function chatThroughBinding(
               profileDir,
               projectPath,
               prompt: input.prompt,
-              followupUrl: prompt => followupLink(chatId, Date.now(), prompt),
+              followupUrl: chatId.startsWith('orca-pi-')
+                ? null
+                : prompt => followupLink(chatId, Date.now(), prompt),
             })
       if (replayed !== null) {
         // Pas de mise en cache : relire le transcript à chaque régénération
@@ -960,6 +1023,9 @@ async function chatThroughBinding(
         projectPath: bound,
         choice,
         signatures,
+        account: profileDir,
+        rotation: input.rotation,
+        resolveChoice: account => resolveModelChoice(input.model, account),
         askTool: input.askTool,
         resumeRef: bindings.resumeRef(input.chatId),
         messages: input.messages,
@@ -1030,6 +1096,12 @@ async function agentCompletion(
     projectPath: string
     /** Sélection à écrire avant le lancement, ou `null` pour ne rien changer. */
     choice: ModelChoice | null
+    /** Compte de la session (profil CLI), jamais le global figé. */
+    account: string
+    /** Rotation automatique sur `quota_exhausted`, ou `null`. */
+    rotation: ((from: string) => string | null) | null
+    /** Relit le modèle chez un autre compte (rotation), s'il est fourni. */
+    resolveChoice?: (account: string) => ModelChoice | null
     /** Signature du fil envoyé : enregistrée seulement si le tour aboutit. */
     signatures: string[]
     /** Répondre par la carte native plutôt que par du texte numéroté. */
@@ -1047,8 +1119,9 @@ async function agentCompletion(
     return reply.code(400).send(errorBody('message utilisateur vide', 'empty_message'))
   }
 
-  const model = input.choice ?? undefined
+  let model = input.choice ?? undefined
   const continueRef = input.resumeRef ?? undefined
+  let account = input.account
   /** La session de CETTE conversation : le dossier seul ne l'identifie plus. */
   const ref = sessionRef(input.chatId, input.projectPath)
 
@@ -1061,9 +1134,30 @@ async function agentCompletion(
    * une conversation de la CLI (`--continue`), qui porte déjà son contexte.
    */
   let prompt = input.prompt
+  /** Images écrites pour CE tour : leur chemin part aussi dans la mémoire. */
+  let savedImages: SavedImage[] = []
+
+  // Les images voyagent hors de la TUI (elle n'expose aucune API pour ça) :
+  // on les écrit dans le projet et on nomme les fichiers dans la consigne.
+  // L'outil `read` de la CLI affiche les images, donc l'agent les voit.
+  if (!input.taskCall) {
+    const images = trailingUserImages(input.messages)
+    if (images.length > 0) {
+      try {
+        savedImages = saveImages(input.projectPath, input.chatId, images)
+        prompt = promptWithImages(prompt, savedImages)
+        journal.write('images_attached', { chatId: input.chatId, count: savedImages.length })
+      } catch (error) {
+        journal.write('images_failed', {
+          chatId: input.chatId,
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+  }
 
   /**
-   * Lien d'une suggestion de suite (`🔧 suggest_followups`) : cliquer envoie à
+   * Lien d'une suggestion de suite (`suggest_followups`) : cliquer envoie à
    * la CLI le prompt qu'elle a préparé, sans le recopier.
    *
    * L'horodatage du jeton est figé au PREMIER rendu du tour : le flux et le
@@ -1072,10 +1166,14 @@ async function agentCompletion(
    * liens apparaissent, pas au début d'un tour qui peut durer une heure.
    */
   let followupAt: number | null = null
-  const followupUrl = (prompt: string): string => {
-    followupAt ??= Date.now()
-    return followupLink(input.chatId, followupAt, prompt)
-  }
+  // Un chat Pi/Orca n'a pas de page de chat : un lien y ouvrirait le
+  // navigateur au lieu d'envoyer la suite, donc ses suites partent en clair.
+  const followupUrl: FollowupUrl | null = input.chatId.startsWith('orca-pi-')
+    ? null
+    : (prompt: string): string => {
+        followupAt ??= Date.now()
+        return followupLink(input.chatId, followupAt, prompt)
+      }
 
   /**
    * Lance le tour et le rend visible à `replayTurn` : un rechargement pendant le
@@ -1091,6 +1189,11 @@ async function agentCompletion(
       session => session.send(prompt, onDelta, onThought, { followupUrl }),
       model,
       continueRef,
+      account,
+      // `ready()` a déjà rouvert une session morte ; si une autre CLI du même
+      // compte l'a tuée entre-temps, une consigne utilisateur la rouvre encore
+      // au lieu de rendre « session terminée » sans lancer de tour.
+      !input.taskCall,
     )
     // Le fil n'entre dans la CLI qu'une fois ce tour ACCEPTÉ : un appel interne
     // d'OpenWebUI ne doit pas consommer la reprise du message suivant.
@@ -1123,6 +1226,27 @@ async function agentCompletion(
       console.warn(`[signature] non enregistrée pour ${input.chatId} : ${message}`)
       journal.write('signature_error', { chatId: input.chatId, message })
     }
+    // Mémoire du chat : la consigne telle que l'utilisateur l'a écrite (avec
+    // le chemin de ses images) et la réponse VISIBLE de l'agent. Elle sera
+    // rejouée dans la prochaine CLI neuve.
+    if (!input.taskCall) {
+      try {
+        const userTurn: ArchivedTurn = {
+          role: 'user',
+          text: input.prompt,
+          ...(savedImages.length > 0 ? { images: savedImages.map(image => image.path) } : {}),
+        }
+        chatArchive.append(
+          input.chatId,
+          result.text ? [userTurn, { role: 'assistant', text: result.text }] : [userTurn],
+        )
+      } catch (error) {
+        journal.write('archive_failed', {
+          chatId: input.chatId,
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
     // La conversation que ce chat vient d'utiliser : `/recover` doit lire la
     // sienne, pas celle d'un autre chat du même projet. Jamais bloquant.
     const usedChatRef =
@@ -1150,7 +1274,7 @@ async function agentCompletion(
     if (result.finish === 'session_ended') {
       const token = signActionToken(config.apiKey, input.chatId)
       const url = `http://127.0.0.1:${String(config.port)}/a/continue?t=${encodeURIComponent(token)}`
-      result.text = `${result.text}\n\n**[▶ Continuer](${url})** — ou écris \`continue\` dans le chat.`
+      result.text = `${result.text}\n\n**[Continuer](${url})** — ou écris \`continue\` dans le chat.`
     }
     const record = recordOf({
       chatId: input.chatId,
@@ -1164,17 +1288,76 @@ async function agentCompletion(
     return result
   }
 
+  /**
+   * Ouvre la session, et bascule UNE fois si le compte choisi est épuisé.
+   *
+   * La rotation ne s'applique qu'au refus à l'OUVERTURE : aucun tour n'a été
+   * lancé, donc réessayer ne duplique rien. Jamais de boucle : un seul essai.
+   */
+  const readyWithRotation = async () => {
+    try {
+      return await host.ready(ref, model, continueRef, !input.taskCall, account)
+    } catch (error) {
+      if (
+        !(error instanceof SessionRefused) ||
+        error.code !== 'quota_exhausted' ||
+        input.rotation === null
+      ) {
+        throw error
+      }
+      const fallback = input.rotation(account)
+      if (fallback === null) throw error
+      account = fallback
+      model = input.resolveChoice?.(fallback) ?? undefined
+      return await host.ready(ref, model, continueRef, !input.taskCall, account)
+    }
+  }
+
   try {
-    const status = await host.ready(ref, model, continueRef)
+    // Une consigne de l'utilisateur rouvre une CLI morte ; un appel interne
+    // d'OpenWebUI (titre, RAG) non : il consommerait une session en silence.
+    const status = await readyWithRotation()
+    // Ce qui décide d'une reprise, pour ne pas deviner après coup : un journal
+    // sans `context_replay` dit lequel des trois a manqué.
+    journal.write('session_ready', {
+      chatId: input.chatId,
+      threadFed: status.threadFed,
+      resumeRef: continueRef ?? null,
+      taskCall: input.taskCall,
+      account,
+    })
     // Le fil manque tant que cette CLI n'a reçu aucune consigne de CONVERSATION.
     // `chatRef` ne suffit pas : un appel interne d'OpenWebUI (RAG, titre) ouvre
     // la session et le pose, puis la vraie consigne partait sans aucun contexte.
     if (!input.taskCall && !status.threadFed && continueRef === undefined) {
-      prompt = promptWithContext(input.prompt, input.messages, MAX_PROMPT_CHARS) ?? input.prompt
-      if (prompt !== input.prompt) {
+      // Le fichier du chat est la référence : il survit au redémarrage du
+      // pont et à une bascule de compte, là où l'historique du client peut
+      // manquer. Les messages de la requête restent le repli.
+      const archivedTurns = chatArchive.turns(input.chatId)
+      const archived = contextFromArchive(prompt, archivedTurns, MAX_PROMPT_CHARS)
+      const replayed = archived ?? promptWithContext(prompt, input.messages, MAX_PROMPT_CHARS)
+      if (replayed !== null) {
+        prompt = replayed
+        // Premier passage après l'arrivée de la mémoire : le fil antérieur du
+        // client est semé dans le fichier, pour que le prochain redémarrage
+        // n'ait plus besoin de lui et garde tout l'historique.
+        if (archived === null) {
+          const seeded = priorTurns(input.messages)
+          if (seeded.length > 0) {
+            try {
+              chatArchive.append(input.chatId, seeded)
+            } catch (error) {
+              journal.write('archive_failed', {
+                chatId: input.chatId,
+                message: error instanceof Error ? error.message : String(error),
+              })
+            }
+          }
+        }
         journal.write('context_replay', {
           chatId: input.chatId,
-          messages: input.messages.length,
+          messages: archived === null ? input.messages.length : archivedTurns.length,
+          source: archived === null ? 'request' : 'archive',
           chars: prompt.length,
         })
       }
@@ -1192,6 +1375,7 @@ async function agentCompletion(
         .send(errorBody(error.message, error.code))
     }
     if (error instanceof SessionGone) {
+      journal.write('session_gone', { chatId: input.chatId, taskCall: input.taskCall })
       return reply.code(503).send(errorBody(error.message, 'session_gone'))
     }
     if (error instanceof TooManySessions) {
@@ -1296,6 +1480,12 @@ async function agentCompletion(
     // rafraîchissement. La réponse est gardée et rejouée à la reconnexion.
     if (finished) return
     journal.write('turn_detached', { chatId: input.chatId })
+    // Pi (Orca) n'attend plus rien après son Stop : sans interruption la CLI
+    // continuerait à travailler et à consommer le quota pour une réponse que
+    // personne ne lira. OpenWebUI garde le tour au bout (réponse rejouée).
+    if (isPiChatId(input.chatId) && host.interrupt(ref)) {
+      journal.write('turn_interrupted', { chatId: input.chatId })
+    }
   })
 
   const send = (payload: Record<string, unknown>): void => {
@@ -1311,7 +1501,7 @@ async function agentCompletion(
   let contentSeen = false
   const activity = setTimeout(() => {
     if (closed || finished || contentSeen) return
-    send(chunk({ content: '_⏳ Tour en cours — Freebuff travaille…_\n\n' }))
+    send(chunk({ content: '_Tour en cours — Freebuff travaille…_\n\n' }))
   }, config.activityAfterMs)
   activity.unref()
 
@@ -1436,12 +1626,24 @@ export interface BridgeOverrides {
     refusal: string | null
   } | null>
   bindingsFile?: string
+  /** Fichier des comptes par chat (les tests partent d'un état vierge). */
+  accountsFile?: string
+  /** Fichier des défauts de compte par workspace (comme `accountsFile`). */
+  workspaceAccountsFile?: string
+  /** Cache de quotas injecté (tests : aucune sonde réelle, horloge pilotée). */
+  quotaCache?: ProfileQuotaCache
+  /** Intervalle du cycle de mesure (les tests le désactivent avec 0). */
+  quotaRefreshMs?: number
+  /** Démarre le cycle de mesure au lancement. Faux dans les tests HTTP. */
+  autoQuotaRefresh?: boolean
   /** Binaire affiché par le diagnostic (les tests simulent un binaire absent). */
   freebuffBin?: string
   /** Profil affiché par le diagnostic (les tests simulent un profil absent). */
   profileDir?: string
   /** Limite de sessions vivantes (les tests veulent un refus sans ouvrir trois projets). */
   maxSessions?: number
+  /** Délai de fermeture d'une session inactive (`0` désactive, tests). */
+  sessionIdleMs?: number
   /** Toast de fin de tour : remplacé dans les tests, qui n'envoient rien au bureau. */
   notify?: (toast: Toast) => void
   /** Démarre l'import périodique (PRD US-05). Faux dans les tests HTTP. */
@@ -1490,6 +1692,16 @@ function loadQuotaSnapshot(file: string): QuotaSnapshot | null {
   }
 }
 
+/** Compte explicite d'un chat, ou repli global. */
+interface ResolvedAccount {
+  path: string
+  name: string
+  /** Un pin de chat ou un défaut de workspace a tranché. */
+  explicit: boolean
+  origin: 'chat' | 'workspace' | null
+  source: AccountSource | null
+}
+
 export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
   /**
    * Profil supervisé — MUTABLE depuis la bascule (`POST /api/profile`).
@@ -1504,8 +1716,8 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
   const journal = new Journal({ dir: path.join(config.dataDir, 'logs') })
   const host = new SessionHost(
     overrides.openSession ??
-      ((projectDir, continueRef, profileDir) =>
-        FreebuffSession.start({
+      (async (projectDir, continueRef, profileDir) => {
+        const session = await FreebuffSession.start({
           projectDir,
           // Le compte de la session : `SessionHost` passe celui de la CLI qui
           // naît — une session restée sur l'ancien compte ne le suit pas.
@@ -1514,7 +1726,10 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
           // binaire, sans redémarrer le pont.
           bin: resolveFreebuffBin(profileDir),
           continueRef,
-        })),
+        })
+        journal.write('cli_spawn', { pid: session.pid, projectDir, profileDir, continueRef: continueRef ?? null })
+        return session
+      }),
     // Écriture paresseuse : le modèle s'écrit chez le profil de la session qui
     // RELANCE, jamais dans celui d'un autre compte.
     { set: (choice, profileDir) => new ModelSettings(path.join(profileDir, 'settings.json')).set(choice) },
@@ -1524,11 +1739,43 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
       onModelSwitch: (from, to, pid) => journal.write('model_switch', { from, to, pid }),
       // Reprendre une conversation la relance aussi, avec `--continue`.
       onResume: (ref, pid) => journal.write('session_resume', { ref, pid }),
+      // Le pont rend lui-même le slot d'une CLI sans tour : tracer la fermeture
+      // (ou le processus qui a résisté) pour expliquer la limite de sessions.
+      onIdleClose: (status, stopped) => {
+        journal.write('session_idle_close', {
+          chatId: status.chatRef,
+          key: status.key,
+          pid: status.pid,
+          ok: stopped.ok,
+          remaining: stopped.remaining,
+          account: status.account,
+        })
+        if (stopped.remaining) {
+          console.error(`[idle] le processus ${String(status.pid)} survit à taskkill`)
+        }
+      },
     },
     // La limite se compte PAR COMPTE : chaque profil garde ses propres slots.
-    { limit: overrides.maxSessions ?? config.maxSessions, account: () => currentProfile },
+    {
+      limit: overrides.maxSessions ?? config.maxSessions,
+      account: () => currentProfile,
+      idleMs: overrides.sessionIdleMs ?? config.sessionIdleMs,
+    },
   )
   const bindings = new Bindings(overrides.bindingsFile ?? path.join(config.dataDir, 'bindings.json'))
+  /**
+   * Comptes par chat et par workspace.
+   *
+   * Le compte d'un chat Pi ne vit plus seulement dans `currentProfile` : il est
+   * retenu ici, et survit au redémarrage du pont. Le défaut de workspace ne
+   * s'applique qu'aux chats Pi (`orca-pi-`), jamais aux chats OpenWebUI.
+   */
+  const chatAccounts = new AccountStore(
+    overrides.accountsFile ?? path.join(config.dataDir, 'chat-accounts.json'),
+  )
+  const workspaceAccounts = new AccountStore(
+    overrides.workspaceAccountsFile ?? path.join(config.dataDir, 'workspace-accounts.json'),
+  )
   const bin = (): string => overrides.freebuffBin ?? resolveFreebuffBin(currentProfile)
 
   /**
@@ -1707,6 +1954,75 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
   }
 
   /**
+   * Snapshot de quotas : mesuré au démarrage puis toutes les 30 minutes.
+   *
+   * Aucune route ne sonde : ouvrir une TUI à chaque `/api/profiles` prendrait
+   * 45 s et lancerait des processus pour rien. Le cycle écrit le même
+   * `profiles.json` que le lanceur, avec sa date ; les routes le lisent.
+   */
+  /** Une mesure de profil, sans second essai (le cycle ajoute le sien). */
+  const readProfileQuota = async (candidate: string): Promise<ProfileQuota> => {
+    const result = await readQuota({
+      bin: resolveFreebuffBin(candidate),
+      profileDir: candidate,
+      cwd: path.join(config.dataDir, 'quota-probe'),
+    })
+    const found = result?.quota.found === true
+    return {
+      profile: candidate,
+      remainingHours: found ? result.quota.remainingHours : null,
+      totalHours: found ? result.quota.totalHours : null,
+    }
+  }
+
+  const quotaCache =
+    overrides.quotaCache ??
+    new ProfileQuotaCache({
+      intervalMs: overrides.quotaRefreshMs ?? config.quotaRefreshMs,
+      discover: () => discoverProfiles(path.dirname(currentProfile)),
+      probe: profile =>
+        // Même règle que le lanceur : une mesure ambiguë (rien lu, ou 0/0) est
+        // redemandée UNE fois ; une mesure lisible n'est jamais redemandée.
+        probeProfile(profile, readProfileQuota, 1_500),
+      probeOnce: readProfileQuota,
+      live: account => {
+        if (!host.hasLiveSession(account)) return { alive: false, quota: null }
+        const view = host.liveQuota(account)
+        return {
+          alive: true,
+          quota:
+            view === null
+              ? null
+              : {
+                  profile: account,
+                  remainingHours: view.remainingHours,
+                  totalHours: view.totalHours,
+                },
+        }
+      },
+      read: readProfileReport,
+      write: report => {
+        const file = profilesFile(config.dataDir)
+        // « Fichier illisible jamais réécrit » : une mesure ne doit pas
+        // effacer un rapport qu'un humain pourrait réparer à la main.
+        if (readProfileReport() === null) {
+          let exists = true
+          try {
+            fs.statSync(file)
+          } catch {
+            exists = false
+          }
+          if (exists) throw new Error(`${path.basename(file)} illisible : réécriture refusée`)
+        }
+        writeProfileReport(file, report)
+      },
+      onError: error =>
+        journal.write('quota_cycle_failed', {
+          message: error instanceof Error ? error.message : String(error),
+        }),
+    })
+
+  /**
    * Profils que la bascule peut proposer.
    *
    * La détection du LANCEMENT (`scripts/pick-profile.ts` → `profiles.json`)
@@ -1732,6 +2048,70 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
     return merged
   }
 
+  /**
+   * Compte résolu d'un chat : pin du chat, puis défaut du workspace Pi, puis
+   * compte global. Le défaut de workspace ne vaut QUE pour un chat `orca-pi-` :
+   * un chat OpenWebUI sur le même dossier garde le compte global.
+   */
+  const resolveAccount = (chatId: string): ResolvedAccount => {
+    chatAccounts.refresh()
+    workspaceAccounts.refresh()
+    bindings.refresh()
+
+    const pinned = chatAccounts.get(chatId)
+    if (pinned !== null && findProfile(pinned.profilePath) !== null) {
+      return {
+        path: pinned.profilePath,
+        name: pinned.profileName,
+        explicit: true,
+        origin: 'chat',
+        source: pinned.source,
+      }
+    }
+
+    if (isPiChatId(chatId)) {
+      const projectPath = bindings.get(chatId)
+      if (projectPath !== null) {
+        const inherited = workspaceAccounts.get(workspaceKey(projectPath))
+        if (inherited !== null && findProfile(inherited.profilePath) !== null) {
+          return {
+            path: inherited.profilePath,
+            name: inherited.profileName,
+            explicit: true,
+            origin: 'workspace',
+            source: inherited.source,
+          }
+        }
+      }
+    }
+
+    return {
+      path: currentProfile,
+      name: path.basename(currentProfile),
+      explicit: false,
+      origin: null,
+      source: null,
+    }
+  }
+
+  /** Profil d'un nom ou d'un chemin, tel qu'il est proposé à la bascule. */
+  const findProfile = (value: string): ProfileReading | null => {
+    const wanted = value.trim()
+    if (wanted === '') return null
+    return (
+      knownProfiles().find(reading => profileKey(reading.path) === profileKey(wanted)) ??
+      knownProfiles().find(reading => reading.name === wanted) ??
+      null
+    )
+  }
+
+  /** Lecture en cache d'un profil, ou `null` s'il n'a pas été mesuré. */
+  const cachedReading = (profilePath: string): ProfileReading | null => {
+    const report = quotaCache.snapshot
+    if (report === null) return null
+    return report.profiles.find(reading => profileKey(reading.path) === profileKey(profilePath)) ?? null
+  }
+
   const app = Fastify({
     logger: false,
     // Un historique OpenWebUI peut être volumineux (messages + fichiers joints).
@@ -1742,6 +2122,7 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
   // garderait un slot occupé et le prochain démarrage se heurterait à la limite.
   app.addHook('onClose', async () => {
     importScheduler.stop()
+    quotaCache.stop()
     for (const stopped of host.stop()) {
       if (stopped.ok) continue
       journal.write('stop_failed', { pid: stopped.pid })
@@ -1838,16 +2219,18 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
   /**
    * Quota affiché AU-DESSUS de la saisie dans OpenWebUI.
    *
-   * Rien n'est lancé ici : la valeur vient du pied de la TUI de la session
-   * vivante (`left`), et à défaut de la dernière lecture enregistrée (`quota`,
-   * bandeau d'une session ou sonde demandée par `/health?quota=1`) — y compris
-   * celle d'avant le redémarrage du pont. `chatId` limite la lecture à la
-   * session du projet lié à ce chat. Une relecture par `/model` est déclenchée
-   * dans la session vivante (au plus une par `QUOTA_REFRESH_MS`), sans
-   * attendre : la réponse rend tout de suite la dernière valeur connue.
+   * Sans `probe=1`, rien n'est lancé : la valeur vient du pied de la TUI de la
+   * session vivante (`left`), et à défaut de la dernière lecture enregistrée
+   * (`quota`, bandeau d'une session ou sonde demandée par `/health?quota=1`) —
+   * y compris celle d'avant le redémarrage du pont. `chatId` limite la lecture
+   * à la session du projet lié à ce chat. Une relecture par `/model` est
+   * déclenchée dans la session vivante (au plus une par `QUOTA_REFRESH_MS`),
+   * sans attendre : la réponse rend tout de suite la dernière valeur connue.
+   * `probe=1` (utilisé par `/quota`, jamais par la barre) attend une mesure
+   * fraîche : `/model` sur une session vivante, sinon une CLI sans consigne.
    */
   app.get('/api/quota', async request => {
-    const query = request.query as { chatId?: unknown }
+    const query = request.query as { chatId?: unknown; probe?: unknown }
     const chatId = typeof query.chatId === 'string' && query.chatId.trim() !== '' ? query.chatId : null
     const projectPath = chatId === null ? null : bindings.get(chatId)
     // La barre suit LA conversation ouverte, pas le dossier : deux chats sur le
@@ -1859,6 +2242,51 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
     if (ref !== null && host.accountOf(ref) === currentProfile) refreshQuotaInSession(ref)
 
     const left = host.sessionLeft(ref ?? undefined)
+    // Le compte du chat, et SA mesure en cache : la barre d'un chat Pi ne
+    // peint pas le quota du compte global. Un chat sans compte explicite
+    // garde la mesure du compte global.
+    const account = chatId === null ? null : resolveAccount(chatId)
+    const target = account?.path ?? currentProfile
+
+    // `/quota` demande une valeur FRAÎCHE. `/api/quota` reste en lecture seule :
+    // la barre OpenWebUI l'appelle en boucle et ne doit jamais lancer de TUI.
+    let fresh: ProfileQuota | null = null
+    if (query.probe === '1' && !config.stub) {
+      if (host.hasLiveSession(target)) {
+        const view = await host.refreshQuotaFor(target)
+        if (view !== null && view.found) {
+          fresh = {
+            profile: target,
+            remainingHours: view.remainingHours,
+            totalHours: view.totalHours,
+          }
+          quotaCache.record(fresh)
+        }
+      } else {
+        // Aucune session à relire : on charge la CLI sans consigne, comme le
+        // cache, mais pour ce seul compte et avec le résultat attendu. Le cache
+        // partage une sonde déjà en vol sur ce profil au lieu d'en lancer une
+        // seconde.
+        fresh = await quotaCache.measure(target)
+      }
+
+      // Relecture impossible (tour en cours, panneau non lu) : au moins le
+      // bandeau déjà en mémoire, plutôt que la valeur encore plus ancienne.
+      if (fresh === null) {
+        const view = host.liveQuota(target)
+        if (view !== null && view.found) {
+          fresh = {
+            profile: target,
+            remainingHours: view.remainingHours,
+            totalHours: view.totalHours,
+          }
+          quotaCache.record(fresh)
+        }
+      }
+    }
+
+    const reading = fresh ?? cachedReading(target)
+    const report = readProfileReport()
     return {
       at: Date.now(),
       left:
@@ -1866,6 +2294,23 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
           ? null
           : { minutes: left.minutes, totalMinutes: left.totalMinutes, at: left.at },
       quota: quotaReading,
+      chatAccount:
+        account === null || !account.explicit
+          ? null
+          : {
+              name: account.name,
+              path: displayProfilePath(account.path),
+              source: account.source,
+            },
+      cached:
+        reading === null
+          ? null
+          : {
+              remainingHours: reading.remainingHours,
+              totalHours: reading.totalHours,
+              detectedAt: fresh === null ? (report?.at ?? null) : (quotaCache.snapshot?.at ?? Date.now()),
+              stale: fresh === null ? quotaCache.isStaleAt(report?.at ?? null) : false,
+            },
       attention: chatId === null ? null : (turns.attention.get(chatId) ?? null),
     }
   })
@@ -1874,15 +2319,38 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
    * Profils Freebuff proposés à la bascule, avec les heures mesurées au
    * LANCEMENT. Rien n'est sondé ici : quatre TUI prendraient une minute.
    */
-  app.get('/api/profiles', async () => {
+  app.get('/api/profiles', async (request, reply) => {
+    const query = request.query as { chatId?: unknown }
+    const chatId = typeof query.chatId === 'string' && query.chatId.trim() !== '' ? query.chatId : null
+    if (chatId !== null && (chatAccounts.readError !== null || workspaceAccounts.readError !== null)) {
+      return reply.code(503).send({
+        error: {
+          message: chatAccounts.readError ?? workspaceAccounts.readError ?? 'comptes illisibles',
+          code: 'accounts_unreadable',
+        },
+      })
+    }
     const report = readProfileReport()
+    const account = chatId === null ? null : resolveAccount(chatId)
+    const selected = account !== null && account.explicit ? profileKey(account.path) : null
     return {
       current: path.basename(currentProfile),
       currentPath: currentProfile,
       detectedAt: report === null ? null : report.at,
+      chatId,
+      chatAccount:
+        account === null || !account.explicit
+          ? null
+          : {
+              name: account.name,
+              path: displayProfilePath(account.path),
+              source: account.source,
+            },
+      stale: quotaCache.isStaleAt(report === null ? null : report.at),
       profiles: knownProfiles().map(reading => ({
         ...reading,
         current: profileKey(reading.path) === profileKey(currentProfile),
+        selected: selected !== null && profileKey(reading.path) === selected,
       })),
     }
   })
@@ -1923,6 +2391,96 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
     }
     journal.write('profile_switch', { from, to: currentProfile, kept: host.aliveCount() })
     return { ok: true, changed: true, profile: { ...wanted, current: true }, stopped: 0 }
+  })
+
+  /**
+   * Compte d'un chat Pi (`/compte`) : pin du chat + défaut du workspace.
+   *
+   * Le pin est retenu pour ce chat, et le workspace prend le même compte pour
+   * les prochains chats du dossier. La session INACTIVE du chat est arrêtée pour
+   * que le message suivant naisse sur le nouveau compte ; une session qui tourne
+   * n'est jamais fermée, et la bascule est refusée AVANT de fermer quoi que ce
+   * soit si ce compte n'a plus d'heures.
+   */
+  app.post('/api/account', async (request, reply) => {
+    const body = (request.body ?? {}) as { chatId?: unknown; profile?: unknown }
+    if (typeof body.chatId !== 'string' || body.chatId.trim() === '') {
+      return reply.code(400).send(errorBody('chatId manquant', 'no_chat_id'))
+    }
+    if (typeof body.profile !== 'string' || body.profile.trim() === '') {
+      return reply.code(400).send(errorBody('profil manquant', 'profile_missing'))
+    }
+    if (chatAccounts.readError !== null || workspaceAccounts.readError !== null) {
+      return reply.code(503).send({
+        error: {
+          message: chatAccounts.readError ?? workspaceAccounts.readError ?? 'comptes illisibles',
+          code: 'accounts_unreadable',
+        },
+      })
+    }
+
+    const chatId = body.chatId.trim()
+    const wanted = findProfile(body.profile)
+    if (wanted === null) {
+      return reply
+        .code(404)
+        .send(errorBody('profil inconnu : le choix ne propose que les profils détectés', 'profile_unknown'))
+    }
+
+    // Le pin est écrit même sur un compte à 0 h : le choix explicite doit
+    // pouvoir être posé avant une rotation, et `/quota` le signalera.
+    const cached = cachedReading(wanted.path)
+    const record = accountRecord(wanted.path, 'manual')
+    let workspaceUpdated = false
+    try {
+      chatAccounts.set(chatId, record)
+      const projectPath = bindings.get(chatId)
+      if (projectPath !== null && isPiChatId(chatId)) {
+        workspaceAccounts.set(workspaceKey(projectPath), record)
+        workspaceUpdated = true
+      }
+    } catch (error) {
+      return reply.code(503).send({
+        error: {
+          message: error instanceof Error ? error.message : String(error),
+          code: 'accounts_unreadable',
+        },
+      })
+    }
+
+    // Une session qui tourne n'est pas fermée : le pin s'appliquera au chat
+    // suivant, après la fin du tour.
+    let stopped = false
+    const projectPath = bindings.get(chatId)
+    if (projectPath !== null && !turns.inFlight.has(chatId)) {
+      const ref = sessionRef(chatId, projectPath)
+      const result = await host.useExisting(ref, async session => {
+        const result = session.stop()
+        return result.ok && !result.remaining
+      })
+      stopped = result === true
+    }
+
+    journal.write('account_switch', {
+      chatId,
+      to: wanted.name,
+      source: 'manual',
+      workspaceUpdated,
+      stopped,
+    })
+    return {
+      ok: true,
+      chatId,
+      account: {
+        name: wanted.name,
+        path: displayProfilePath(wanted.path),
+        remainingHours: cached?.remainingHours ?? null,
+        totalHours: cached?.totalHours ?? null,
+        stale: quotaCache.isStaleAt(readProfileReport()?.at ?? null),
+      },
+      workspaceUpdated,
+      stopped,
+    }
   })
 
   /**
@@ -1975,7 +2533,7 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
       throw error
     }
 
-    const run = host.use(ref, session => session.send('continue', () => {}))
+    const run = host.use(ref, session => session.send('continue', () => {}), undefined, undefined, undefined, true)
     turns.inFlight.set(verified.chatId, { signatures: [], result: run })
     const clear = (): void => {
       if (turns.inFlight.get(verified.chatId)?.result === run) turns.inFlight.delete(verified.chatId)
@@ -2004,7 +2562,7 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
   })
 
   /**
-   * Suggestion de suite : le `🔧 suggest_followups` d'un tour devient un lien
+   * Suggestion de suite : le `suggest_followups` d'un tour devient un lien
    * qui envoie à la CLI le prompt que l'agent avait préparé, sans recopie.
    *
    * Même preuve que le bouton Continuer (signée, 10 minutes, usage unique) :
@@ -2057,7 +2615,7 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
       throw error
     }
 
-    const run = host.use(ref, session => session.send(prompt, () => {}))
+    const run = host.use(ref, session => session.send(prompt, () => {}), undefined, undefined, undefined, true)
     turns.inFlight.set(verified.chatId, { signatures: [], result: run })
     const clear = (): void => {
       if (turns.inFlight.get(verified.chatId)?.result === run) turns.inFlight.delete(verified.chatId)
@@ -2158,6 +2716,30 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
     return { ok: true, projectPath: verdict.path }
   })
 
+  /**
+   * Suites du dernier tour, pour le panneau Orca.
+   *
+   * Lu dans l'archive du chat (le texte rendu), donc disponible même après un
+   * redémarrage du pont. `chatId` désigne un chat ; `project` le chat le plus
+   * récent de ce dossier, puisque le panneau connaît le workspace, pas le chat.
+   */
+  app.get('/api/followups', async request => {
+    const query = request.query as { chatId?: unknown; project?: unknown }
+    const chatId =
+      typeof query.chatId === 'string' && query.chatId.trim() !== ''
+        ? query.chatId.trim()
+        : typeof query.project === 'string' && query.project.trim() !== ''
+          ? bindings.latestForProject(query.project.trim())
+          : null
+    if (chatId === null) return { chatId: null, items: [] }
+    const turns = chatArchive.turns(chatId)
+    const answer = [...turns].reverse().find(turn => turn.role === 'assistant')
+    return {
+      chatId,
+      items: answer === undefined ? [] : followupsFromMarkdown(answer.text),
+    }
+  })
+
   app.get('/diagnostic', async (_request, reply) =>
     reply.type('text/html; charset=utf-8').send(renderDiagnosticPage(healthSnapshot())))
 
@@ -2215,6 +2797,57 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
     journal.write('request', { chatId, model, messages: messages.length, stream })
 
     if (!config.stub) {
+      // Compte du CHAT : pin de chat, défaut du workspace Pi, ou compte global.
+      const account = chatId === null ? null : resolveAccount(chatId)
+      // Une session DÉJÀ vivante garde son compte : un chat OpenWebUI n'est
+      // jamais déplacé par une bascule globale. Sans session, la naissance
+      // suit le compte résolu (le global pour OWUI).
+      const projectPath = chatId === null ? null : bindings.get(chatId)
+      const liveAccount =
+        chatId !== null && projectPath !== null
+          ? (host
+              .statuses()
+              .find(status => status.key === sessionRef(chatId, projectPath).key && status.alive)
+              ?.account ?? null)
+          : null
+      const accountProfile =
+        account !== null && account.explicit ? account.path : (liveAccount ?? currentProfile)
+      /**
+       * Rotation automatique : réservée à un chat Pi à compte explicite.
+       *
+       * La bascule est retenue pour ce chat (et son workspace), puis le tour
+       * réessayé une seule fois. Un chat OpenWebUI sans compte par chat n'est
+       * jamais rotaté : son comportement reste celui d'avant.
+       */
+      const rotation =
+        chatId !== null && isPiChatId(chatId) && account !== null && account.explicit
+          ? (from: string): string | null => {
+              const fallback = quotaCache.best(from)
+              if (fallback === null) return null
+              const record = accountRecord(fallback.path, 'auto')
+              try {
+                chatAccounts.set(chatId, record)
+                const projectPath = bindings.get(chatId)
+                if (projectPath !== null && isPiChatId(chatId)) {
+                  workspaceAccounts.set(workspaceKey(projectPath), record)
+                }
+              } catch (error) {
+                journal.write('quota_rotation_failed', {
+                  chatId,
+                  from: path.basename(from),
+                  message: error instanceof Error ? error.message : String(error),
+                })
+                return null
+              }
+              journal.write('quota_rotation', {
+                chatId,
+                from: path.basename(from),
+                to: fallback.name,
+                detectedAt: quotaCache.snapshot?.at ?? null,
+              })
+              return fallback.path
+            }
+          : null
       return chatThroughBinding(
         host,
         bindings,
@@ -2222,15 +2855,17 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
         turns,
         turnLog,
         notifier,
-        // Lu à chaque requête : une bascule de profil doit valoir pour le
+        // Lu à chaque requête : une bascule de compte doit valoir pour le
         // message suivant, pas seulement pour les sessions.
-        currentProfile,
+        accountProfile,
         {
           model,
           stream,
           prompt: lastUserText(messages),
           messages,
           chatId,
+          account: accountProfile,
+          rotation,
           askTool: hasAskTool(body.tools) && config.askCard,
           toolAnswer: lastToolAnswer(messages),
           taskCall: isTaskCall(body.metadata),
@@ -2303,6 +2938,9 @@ export function buildServer(overrides: BridgeOverrides = {}): FastifyInstance {
   })
 
   if (overrides.autoImport === true) importScheduler.start()
+  // Snapshot de quotas : Démarrage puis toutes les 30 min. Faux par défaut
+  // dans les tests, pour qu'une suite ne lance aucune TUI réelle.
+  if (overrides.autoQuotaRefresh === true && !config.stub) quotaCache.start()
 
   return app
 }
@@ -2314,6 +2952,10 @@ if (isMain) {
   const app = buildServer({
     notify: windowsToastSender() ?? undefined,
     autoImport: true,
+    // Mesure des quotas au démarrage puis toutes les 30 min : `/compte`
+    // affiche des heures mesurées, jamais une valeur inventée. Le mode stub
+    // ne lance aucune TUI, donc pas de cycle non plus.
+    autoQuotaRefresh: !config.stub,
   })
   await app.listen({ host: config.host, port: config.port })
 
@@ -2330,6 +2972,11 @@ if (isMain) {
       : `  Freebuff OWUI — une session Freebuff par conversation, ${String(config.maxSessions)} par compte`,
   )
   console.log(`  Sessions      : ${String(config.maxSessions)} max par compte (BRIDGE_MAX_SESSIONS)`)
+  console.log(
+    config.sessionIdleMs > 0
+      ? `  Inactivité    : CLI fermée après ${String(Math.round(config.sessionIdleMs / 60_000))} min (BRIDGE_SESSION_IDLE_MS)`
+      : '  Inactivité    : fermeture désactivée (BRIDGE_SESSION_IDLE_MS=0)',
+  )
   console.log(`  URL OpenWebUI : http://${config.host}:${config.port}/v1`)
   console.log(`  Clé API       : ${config.apiKey}`)
   console.log(`  Départ sélecteur : ${config.projectsRoot.join(', ') || 'dossier utilisateur'}`)

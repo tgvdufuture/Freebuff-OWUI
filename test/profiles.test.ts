@@ -8,6 +8,7 @@ import {
   discoverProfiles,
   mergeProfileReport,
   parseProfileReport,
+  probeProfile,
   profileReport,
   resolveFreebuffBin,
   selectProfile,
@@ -127,6 +128,65 @@ test('la liste fusionne mesures et voisins sans doublon, la mesure gagne', () =>
   )
   assert.equal(merged[0]?.remainingHours, 12, 'les heures mesurées ne sont pas écrasées')
   assert.equal(merged[1]?.remainingHours, null, 'un profil non sondé reste inconnu')
+})
+
+test('une sonde muette est redemandée, et la mesure lisible est gardée', async () => {
+  let attempts = 0
+  const result = await probeProfile(FREEBUFF, async profile => {
+    attempts += 1
+    return attempts === 1 ? probe(profile, null) : probe(profile, 5)
+  })
+
+  assert.deepEqual(result, { profile: FREEBUFF, remainingHours: 5, totalHours: 12 })
+  assert.equal(attempts, 2, 'la seconde mesure est demandée')
+})
+
+test('un compte qui s’annonce vide (0/0) est redemandé une fois', async () => {
+  let attempts = 0
+  const result = await probeProfile(FREEBUFF, async profile => {
+    attempts += 1
+    return attempts === 1
+      ? { profile, remainingHours: 0, totalHours: 0 }
+      : probe(profile, 3)
+  })
+
+  assert.deepEqual(result, { profile: FREEBUFF, remainingHours: 3, totalHours: 12 })
+  assert.equal(attempts, 2)
+})
+
+test('une mesure lisible n’est pas redemandée', async () => {
+  let attempts = 0
+  const result = await probeProfile(SESSION, async profile => {
+    attempts += 1
+    return probe(profile, 6)
+  })
+
+  assert.deepEqual(result, { profile: SESSION, remainingHours: 6, totalHours: 12 })
+  assert.equal(attempts, 1, 'aucune TUI n’est relancée pour rien')
+})
+
+test('deux essais muets rendent un profil illisible, sans heure inventée', async () => {
+  let attempts = 0
+  const result = await probeProfile(MANICODE, async profile => {
+    attempts += 1
+    return probe(profile, null)
+  })
+
+  assert.deepEqual(result, { profile: MANICODE, remainingHours: null, totalHours: null })
+  assert.equal(attempts, 2)
+})
+
+test('un second essai muet n’efface pas une mesure lisible (0/0)', async () => {
+  let attempts = 0
+  const result = await probeProfile(FREEBUFF, async profile => {
+    attempts += 1
+    return attempts === 1
+      ? { profile, remainingHours: 0, totalHours: 0 }
+      : probe(profile, null)
+  })
+
+  assert.deepEqual(result, { profile: FREEBUFF, remainingHours: 0, totalHours: 0 })
+  assert.equal(attempts, 2)
 })
 
 test('BRIDGE_PROFILE_DIR court-circuite la sonde', () => {

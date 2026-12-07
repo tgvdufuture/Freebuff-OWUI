@@ -32,7 +32,10 @@ process.env.BRIDGE_PROFILE_DIR = profileDir
 const { buildServer } = await import('../src/server.ts')
 
 // Une lecture de quota est persistée : chaque test part d'un état vierge.
-beforeEach(() => rmSync(path.join(dataDir, 'quota.json'), { force: true }))
+beforeEach(() => {
+  rmSync(path.join(dataDir, 'quota.json'), { force: true })
+  rmSync(path.join(dataDir, 'profiles.json'), { force: true })
+})
 
 const AUTH = { authorization: 'Bearer test-key-quota' }
 const ALPHA = path.join(projectsRoot, 'alpha').replace(/\\/g, '/')
@@ -215,6 +218,62 @@ test('la barre relit le quota du compte dans la session, via /model', async () =
   // `/api/quota` est appelé en boucle : pas de nouvelle relecture tout de suite.
   await quotaWithin(app, 'chat-refresh', 7)
   assert.equal(RefreshableSession.refreshes, 1)
+
+  await app.close()
+})
+
+test('probe=1 charge la CLI pour un compte sans session, jamais la barre', async () => {
+  const probes: string[] = []
+  const app = buildServer({
+    bindingsFile: path.join(dataDir, `bindings-probe-${String(Date.now())}.json`),
+    openSession: async projectDir => new TimedSession(projectDir, null),
+    quotaProbe: async ({ profileDir: probed }) => {
+      probes.push(probed)
+      return {
+        quota: { found: true, remainingHours: 7, totalHours: 21, exhausted: false },
+        refusal: null,
+      }
+    },
+    quotaRefreshMs: 0,
+  })
+  await bind(app, 'chat-probe', ALPHA)
+  const launches = opened.length
+
+  const response = await app.inject({
+    method: 'GET',
+    url: '/api/quota?chatId=chat-probe&probe=1',
+  })
+  const body = response.json() as {
+    cached: { remainingHours: number; totalHours: number; stale: boolean } | null
+  }
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(probes, [profileDir], 'une seule sonde, sur le compte du chat')
+  assert.equal(body.cached?.remainingHours, 7)
+  assert.equal(body.cached?.totalHours, 21)
+  assert.equal(body.cached?.stale, false)
+  assert.equal(opened.length, launches, 'la sonde CLI ne crée pas de session de chat')
+
+  await app.close()
+})
+
+test('probe=1 relit une session vivante sans lancer de CLI', async () => {
+  const app = makeRefreshableApp()
+  await bind(app, 'chat-refresh-probe', ALPHA)
+  await turn(app, 'chat-refresh-probe')
+
+  const response = await app.inject({
+    method: 'GET',
+    url: '/api/quota?chatId=chat-refresh-probe&probe=1',
+  })
+  const body = response.json() as {
+    cached: { remainingHours: number; totalHours: number; stale: boolean } | null
+  }
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(body.cached?.remainingHours, 7)
+  assert.equal(body.cached?.totalHours, 12)
+  assert.equal(body.cached?.stale, false)
 
   await app.close()
 })

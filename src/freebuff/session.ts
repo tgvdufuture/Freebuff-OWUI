@@ -17,8 +17,9 @@
  * - il ne répond PAS tout seul aux questions de l'agent : il les remonte à
  *   OpenWebUI (`finish: 'question'`) et transmet la réponse suivante au
  *   clavier de la TUI (`ask.ts`) ;
- * - il ne tue jamais la session de lui-même : `stop()` est explicite (bouton ou
- *   déconnexion SSE) et tue l'arbre de processus, pas seulement la TUI.
+ * - la session ne se tue pas elle-même : `stop()` est explicite (bouton,
+ *   déconnexion SSE ou veille d'inactivité du `SessionHost`) et tue l'arbre de
+ *   processus, pas seulement la TUI.
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -32,7 +33,9 @@ import { waitExpired } from './turn-wait.ts'
 import {
   REFUSAL_MESSAGES,
   ScreenBuffer,
+  WHEEL_DOWN,
   classifyRefusal,
+  modelPanelVisible,
   parseQuota,
   parseSessionLeft,
   quotaMatchCount,
@@ -96,6 +99,8 @@ export interface SessionOptions {
   args?: string[]
   /** Attente du démarrage de la TUI avant de conclure à un refus. */
   bootMs?: number
+  /** Délai laissé à `Esc` pour arrêter un tour (voir `interrupt`). */
+  interruptGraceMs?: number
   /**
    * Reprendre cette conversation (`--continue <ref>`) au lieu d'en ouvrir une
    * neuve. Mesuré en S13 : la CLI recharge bien l'historique visé, et crée un
@@ -176,6 +181,11 @@ export interface AgentSession {
     onReasoning?: (text: string) => void,
     options?: TurnOptions,
   ): Promise<TurnResult>
+  /**
+   * Interrompt le tour en cours sans fermer la session (`Esc` dans la TUI).
+   * Absent = la session ne sait pas s'interrompre en douceur.
+   */
+  interrupt?(): void
   stop(): StopResult
 }
 
@@ -218,6 +228,22 @@ const SETTLE_MAX_MS = 6_000
  * réécrit (rename EPERM sous Windows) et l'écran reste la seule source.
  */
 const TRANSCRIPT_GRACE_MS = 3_000
+/**
+ * Délai laissé à `Esc` pour arrêter un tour.
+ *
+ * Mesuré le 2026-12-04 : `Esc` en pleine génération rend la main en ~2 s
+ * (« Agent run cancelled by user »). Passé ce délai le tour est encore en
+ * cours : on tue la session plutôt que de laisser la CLI travailler en fond
+ * pour un client qui n'écoute plus.
+ */
+const DEFAULT_INTERRUPT_GRACE_MS = 15_000
+/**
+ * Durée d'une heure payée, quand la TUI n'en a jamais montré le total.
+ *
+ * La CLI ne l'annonce plus que dans le fichier de session (voir
+ * `sessionExpiry`) ; c'est le dénominateur de la barre OpenWebUI.
+ */
+const SESSION_HOUR_MINUTES = 60
 
 /** Ce qui s'affiche quand la fin du tour est prouvée mais pas sa réponse. */
 const MISSING_TRANSCRIPT_NOTICE =
@@ -277,11 +303,24 @@ export class FreebuffSession implements AgentSession {
   private left: SessionLeftReading | null = null
   /** Dernière sortie de la TUI : sert à attendre qu'elle digère la consigne. */
   private lastOutputAt = 0
+  /** Date de l'interruption douce du tour en cours, ou `null`. */
+  private interruptedAt: number | null = null
+  private readonly interruptGraceMs: number
+  /** Profil de la CLI : son fichier de session y est écrit (voir `sessionExpiry`). */
+  private readonly profileDir: string
   readonly projectDir: string
 
-  private constructor(term: pty.IPty, chatRoot: string, projectDir: string) {
+  private constructor(
+    term: pty.IPty,
+    chatRoot: string,
+    projectDir: string,
+    profileDir: string,
+    interruptGraceMs = DEFAULT_INTERRUPT_GRACE_MS,
+  ) {
     this.term = term
     this.chatRoot = chatRoot
+    this.profileDir = profileDir
+    this.interruptGraceMs = interruptGraceMs
     this.projectDir = projectDir
     term.onData(chunk => {
       this.screen.push(chunk)
@@ -321,9 +360,11 @@ export class FreebuffSession implements AgentSession {
       env: { ...process.env, TERM: 'xterm-256color', FREEBUFF_CONFIG_DIR: profileDir },
     })
 
-    const session = new FreebuffSession(term, chatRoot, projectDir)
+    const session = new FreebuffSession(term, chatRoot, projectDir, profileDir, options.interruptGraceMs)
 
-    await sleep(options.bootMs ?? 12_000)
+    // 14 s : à 12 s, un gros collage (contexte rejoué de 7 Ko) arrivait
+    // pendant le rendu de la TUI et le `\r` de soumission était perdu.
+    await sleep(options.bootMs ?? 14_000)
 
     // Le dossier de chat de CETTE session est celui qui vient d'apparaître au
     // démarrage. S'il n'y en a qu'un, on le tient : l'acceptation n'a plus à
@@ -366,9 +407,11 @@ export class FreebuffSession implements AgentSession {
    * Le bandeau d'ouverture ne bouge plus : il donne la valeur du démarrage, et
    * une session qui a consommé des heures continuait donc à afficher celle
    * d'il y a une heure. Le pied du panneau `/model` écrit le bilan courant
-   * (`3/12 hours daily · resets in …`). Aucun tour n'est envoyé, aucun modèle
-   * n'est choisi : on attend une ligne de quota NOUVELLE, puis `Esc` ferme le
-   * panneau — sans panneau ouvert et sans tour en cours, il ne fait rien.
+   * (`3/12 hours daily · resets in …`), mais il est sous la liste des modèles :
+   * il faut faire défiler le panneau à la molette jusqu'en bas. Aucun tour
+   * n'est envoyé, aucun modèle n'est choisi : on attend une ligne de quota
+   * NOUVELLE, puis `Esc` annule le panneau — sans panneau ouvert et sans tour
+   * en cours, il ne fait rien.
    */
   async refreshQuota(): Promise<QuotaView | null> {
     if (!this.alive || this.stopping || this.pending !== null) return null
@@ -386,6 +429,13 @@ export class FreebuffSession implements AgentSession {
       if (quotaMatchCount(this.screen.value) > before) {
         view = parseQuota(this.screen.value)
         break
+      }
+      // Depuis la refonte de la TUI, le pied « hours daily » n'est plus dans
+      // la fenêtre initiale du panneau. On ne scrolle que quand `/model` est
+      // réellement ouvert, pour ne pas déplacer le chat.
+      if (modelPanelVisible(this.screen.value)) {
+        this.term.write(WHEEL_DOWN)
+        this.term.write(WHEEL_DOWN)
       }
     }
 
@@ -418,8 +468,43 @@ export class FreebuffSession implements AgentSession {
     }
   }
 
+  /**
+   * Temps restant sur l'heure payée.
+   *
+   * Le fichier de session de la CLI fait foi ; le pied de la TUI n'est plus
+   * qu'un repli (anciennes versions, ou avertissement des 5 dernières minutes).
+   */
   get sessionLeft(): SessionLeftReading | null {
-    return this.left
+    const expiry = this.sessionExpiry()
+    if (expiry === null) return this.left
+    return {
+      minutes: Math.max(0, (expiry - Date.now()) / 60_000),
+      totalMinutes: this.left?.totalMinutes ?? SESSION_HOUR_MINUTES,
+      at: Date.now(),
+    }
+  }
+
+  /**
+   * Fin de l'heure payée de CETTE CLI, ou `null`.
+   *
+   * La TUI ne montre plus le compte à rebours (il ne reste que sous 5 min),
+   * mais elle écrit toujours `freebuff-live-<pid>.json` à l'admission, avec
+   * l'`expiresAt` de la session — la même valeur qu'une CLI relancée reprend,
+   * puisqu'une heure est partagée par compte. Lecture locale, aucun appel à
+   * l'API Freebuff.
+   */
+  private sessionExpiry(): number | null {
+    try {
+      const file = path.join(this.profileDir, `freebuff-live-${String(this.term.pid)}.json`)
+      const record = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+        ownerPid?: unknown
+        expiresAt?: unknown
+      }
+      if (record.ownerPid !== this.term.pid || typeof record.expiresAt !== 'number') return null
+      return record.expiresAt
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -433,6 +518,20 @@ export class FreebuffSession implements AgentSession {
   private hourLeftMinutes(): number {
     if (this.left === null) return 0
     return Math.max(0, this.left.minutes - (Date.now() - this.left.at) / 60_000)
+  }
+
+  /**
+   * Interrompt le tour en cours, sans tuer la CLI.
+   *
+   * `Esc` est la touche que la TUI annonce elle-même (« Esc stops it ») :
+   * mesuré en réel, elle rend la main en ~2 s, écrit `[response interrupted]`
+   * et termine le transcript. La session reste donc utilisable pour le
+   * message suivant.
+   */
+  interrupt(): void {
+    if (!this.alive || this.stopping) return
+    this.interruptedAt = Date.now()
+    this.term.write('\x1b')
   }
 
   /** La TUI est laissée vivante jusqu'à un arrêt explicite. */
@@ -461,6 +560,8 @@ export class FreebuffSession implements AgentSession {
     // de CE tour et un horodatage figé (le flux et le rendu final doivent
     // produire exactement la même URL).
     this.followupUrl = options.followupUrl ?? null
+    // Un nouveau tour n'hérite pas de l'interruption du précédent.
+    this.interruptedAt = null
     const text = sanitizePrompt(prompt)
     if (!this.alive) {
       return { text: '', reasoning: '', finish: this.stopping ? 'stopped' : 'died', refusal: null }
@@ -982,8 +1083,8 @@ export class FreebuffSession implements AgentSession {
       const code = failure.code === null ? '' : ` (${failure.code}${failure.status === null ? '' : ` ${String(failure.status)}`})`
       const notice =
         final === 'session_ended'
-          ? `> ⏳ **Session gratuite terminée.** ${failure.message}${code}`
-          : `> ⚠️ ${failure.message}${code}`
+          ? `> **Session gratuite terminée.** ${failure.message}${code}`
+          : `> ${failure.message}${code}`
       return {
         text: markdown === '' ? notice : `${markdown}\n\n${notice}`,
         reasoning: '',
@@ -996,6 +1097,12 @@ export class FreebuffSession implements AgentSession {
     while (Date.now() < deadline) {
       await sleep(POLL_MS)
       if (!this.alive) return render(this.read(), this.stopping ? 'stopped' : 'died')
+      // `Esc` n'a pas arrêté le tour : on tue la session plutôt que de laisser
+      // Freebuff travailler en fond pour un client qui n'écoute plus.
+      if (this.interruptedAt !== null && Date.now() - this.interruptedAt > this.interruptGraceMs) {
+        this.stop()
+        return render(this.read(), 'stopped')
+      }
 
       // Débit fin : ce que la TUI affiche à l'instant. Une image encore instable
       // (texte que la TUI redessine) n'ajoute rien — `advanceStream` n'émet que
@@ -1059,7 +1166,7 @@ export class FreebuffSession implements AgentSession {
         // Le dernier bloc peut être écrit quelques dizaines de millisecondes
         // après `isComplete` : une courte attente évite de le couper.
         await sleep(POLL_MS)
-        return render(this.read(), 'ok')
+        return render(this.read(), this.interruptedAt === null ? 'ok' : 'stopped')
       }
 
       // Preuve de vie : chaque étape écrite repousse l'échéance d'inactivité.
@@ -1076,7 +1183,7 @@ export class FreebuffSession implements AgentSession {
       // OpenWebUI garderait « Freebuff travaille… » pour toujours.
       if (finishedInLog === null && this.logSaysFinished(started)) finishedInLog = Date.now()
       if (finishedInLog !== null && Date.now() - finishedInLog > TRANSCRIPT_GRACE_MS) {
-        const done = render(this.read(), 'ok')
+        const done = render(this.read(), this.interruptedAt === null ? 'ok' : 'stopped')
         return done.text === '' ? { ...done, text: MISSING_TRANSCRIPT_NOTICE } : done
       }
 

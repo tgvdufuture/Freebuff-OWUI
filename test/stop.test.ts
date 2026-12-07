@@ -292,7 +292,7 @@ test('un tour arrêté en non-stream est un 409 distinct d’une erreur de tour'
   await app.close()
 })
 
-test('après la mort de la session, le message suivant reçoit 503 sans relancer', async () => {
+test('après la mort de la session, le message suivant en ouvre une neuve', async () => {
   const sessions: DyingSession[] = []
   const app = makeApp(dir => {
     const session = new DyingSession(dir)
@@ -300,11 +300,11 @@ test('après la mort de la session, le message suivant reçoit 503 sans relancer
     return session
   })
 
-  await bind(app, 'chat-abandon-2')
+  await bind(app, 'chat-relance')
   const first = await app.inject({
     method: 'POST',
     url: '/v1/chat/completions',
-    headers: { ...AUTH, 'x-openwebui-chat-id': 'chat-abandon-2' },
+    headers: { ...AUTH, 'x-openwebui-chat-id': 'chat-relance' },
     payload: {
       model: MODEL,
       stream: false,
@@ -312,21 +312,67 @@ test('après la mort de la session, le message suivant reçoit 503 sans relancer
     },
   })
   assert.equal(first.statusCode, 200)
+  assert.equal(sessions[0]?.alive, false, 'la première CLI est bien morte')
 
   const after = await app.inject({
     method: 'POST',
     url: '/v1/chat/completions',
-    headers: { ...AUTH, 'x-openwebui-chat-id': 'chat-abandon-2' },
+    headers: { ...AUTH, 'x-openwebui-chat-id': 'chat-relance' },
     payload: {
       model: MODEL,
       stream: false,
-      messages: [{ role: 'user', content: 'on reprend ?' }],
+      messages: [
+        { role: 'user', content: 'premier' },
+        { role: 'assistant', content: 'réponse à premier' },
+        { role: 'user', content: 'on reprend ?' },
+      ],
     },
   })
 
-  assert.equal(after.statusCode, 503)
-  assert.equal((after.json() as { error: { code: string } }).error.code, 'session_gone')
-  assert.equal(sessions.length, 1)
+  assert.equal(after.statusCode, 200)
+  assert.equal(sessions.length, 2, 'une seule nouvelle CLI')
+  assert.equal(sessions[1]?.alive, false, 'la nouvelle a bien reçu le tour')
+
+  await app.close()
+})
+
+test('un appel interne d’OpenWebUI ne rouvre pas une session morte', async () => {
+  const sessions: DyingSession[] = []
+  const app = makeApp(dir => {
+    const session = new DyingSession(dir)
+    sessions.push(session)
+    return session
+  })
+
+  await bind(app, 'chat-relance-tache')
+  const first = await app.inject({
+    method: 'POST',
+    url: '/v1/chat/completions',
+    headers: { ...AUTH, 'x-openwebui-chat-id': 'chat-relance-tache' },
+    payload: {
+      model: MODEL,
+      stream: false,
+      messages: [{ role: 'user', content: 'premier' }],
+    },
+  })
+  assert.equal(first.statusCode, 200)
+  assert.equal(sessions[0]?.alive, false)
+
+  const task = await app.inject({
+    method: 'POST',
+    url: '/v1/chat/completions',
+    headers: { ...AUTH, 'x-openwebui-chat-id': 'chat-relance-tache' },
+    payload: {
+      model: MODEL,
+      stream: false,
+      messages: [{ role: 'user', content: 'titre' }],
+      metadata: { task: 'title_generation' },
+    },
+  })
+
+  assert.equal(task.statusCode, 503)
+  assert.equal((task.json() as { error: { code: string } }).error.code, 'session_gone')
+  assert.equal(sessions.length, 1, 'aucune session consommée en silence')
 
   await app.close()
 })

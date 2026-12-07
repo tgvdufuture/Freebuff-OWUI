@@ -50,9 +50,11 @@ export function messageText(content: unknown): string {
 /**
  * Les messages exploitables, SANS le tour en cours.
  *
- * Le tour en cours commence au dernier message `user` : ce qui suit (réponse de
- * l'agent, message `tool` d'une carte) appartient à la consigne qu'on s'apprête
- * à écrire, pas au contexte.
+ * Le tour en cours commence au PREMIER des messages `user` consécutifs de fin
+ * de fil : deux envois rapprochés forment une seule consigne, et le second ne
+ * doit pas rejouer le premier comme s'il appartenait au passé. Ce qui suit la
+ * consigne (réponse de l'agent, message `tool` d'une carte) appartient aussi au
+ * tour en cours, pas au contexte.
  */
 export function priorTurns(messages: ThreadMessage[]): ThreadTurn[] {
   let lastUser = -1
@@ -63,6 +65,8 @@ export function priorTurns(messages: ThreadMessage[]): ThreadTurn[] {
     }
   }
   if (lastUser === -1) return []
+  // Toute la suite de messages `user` de fin de fil est la consigne en cours.
+  while (lastUser > 0 && messages[lastUser - 1]?.role === 'user') lastUser--
 
   const turns: ThreadTurn[] = []
   for (let i = 0; i < lastUser; i++) {

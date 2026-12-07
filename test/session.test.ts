@@ -51,6 +51,9 @@ function take(prompt) {
   )
 }
 
+// Comme la TUI réelle : mode brut. Sans lui, POSIX transforme Entrée en
+// « \n » et la doublure n'accepterait jamais la consigne.
+process.stdin.setRawMode(true)
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk) => {
   for (const char of chunk) {
@@ -120,11 +123,98 @@ function run(prompt) {
   })
 }
 
+// Comme la TUI réelle : mode brut, sinon POSIX livre Entrée en « \n ».
+process.stdin.setRawMode(true)
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk) => {
   for (const char of chunk) {
     if (char === '\r') {
       run(buffer.replace(/\s+/g, ' ').trim())
+      buffer = ''
+    } else {
+      buffer += char
+    }
+  }
+})
+process.stdin.resume()
+setInterval(() => {}, 1_000)
+`
+
+/**
+ * Fausse CLI qui écrit le fichier de session de la vraie : `expiresAt` est la
+ * fin de l'heure payée, reprise telle quelle par une CLI relancée.
+ */
+const LIVE_CLI = String.raw`
+const fs = require('node:fs')
+const path = require('node:path')
+const profile = process.env.FREEBUFF_CONFIG_DIR
+const offset = Number(process.env.FAKE_EXPIRES_OFFSET_MS || 1800000)
+fs.mkdirSync(profile, { recursive: true })
+fs.writeFileSync(
+  path.join(profile, 'freebuff-live-' + String(process.pid) + '.json'),
+  JSON.stringify({
+    instanceId: 'cli:test',
+    model: 'm-test',
+    tokenKey: 'token-test',
+    ownerPid: process.pid,
+    expiresAt: Date.now() + offset,
+  }),
+)
+process.stdin.resume()
+setInterval(() => {}, 1_000)
+`
+
+/**
+ * Fausse CLI qui, comme la vraie, s'arrête sur `Esc` : elle écrit alors son
+ * transcript (`isComplete`) et son `Main prompt finished`, puis rend la saisie.
+ * Sans `Esc`, ce tour ne se termine pas pendant la durée du test.
+ */
+const INTERRUPTIBLE_CLI = String.raw`
+const fs = require('node:fs')
+const path = require('node:path')
+const profile = process.env.FREEBUFF_CONFIG_DIR
+const chatRoot = path.join(profile, 'projects', path.basename(process.cwd()), 'chats')
+const dir = path.join(chatRoot, new Date().toISOString().replace(/[:.]/g, '-'))
+fs.mkdirSync(dir, { recursive: true })
+const log = path.join(dir, 'log.jsonl')
+const line = (entry) => JSON.stringify(entry) + '\n'
+fs.writeFileSync(log, line({ level: 'INFO', timestamp: new Date().toISOString(), msg: '[chat-runtime] started' }))
+const handle = fs.openSync(log, 'a')
+
+let buffer = ''
+let started = false
+
+function finish() {
+  fs.writeFileSync(
+    path.join(dir, 'chat-messages.json'),
+    JSON.stringify([{ variant: 'ai', isComplete: true, blocks: [{ type: 'text', textType: 'text', content: 'premiere ligne reponse interrompue' }] }]),
+  )
+  fs.writeSync(handle, Buffer.from(line({ level: 'INFO', timestamp: new Date().toISOString(), msg: '[send-message] Main prompt finished' })))
+}
+
+// Comme la TUI réelle : mode brut, sinon Esc resterait dans le tampon de
+// ligne en attendant une Entrée.
+process.stdin.setRawMode(true)
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  for (const char of chunk) {
+    if (char === '\x1b') {
+      if (process.env.FAKE_IGNORE_ESC === '1') continue
+      if (started) finish()
+      continue
+    }
+    if (char === '\r') {
+      if (!started) {
+        started = true
+        fs.writeSync(handle, Buffer.from(line({
+          level: 'INFO', timestamp: new Date().toISOString(),
+          msg: '[send-message] Sending message with sdk run config',
+          data: { runConfig: { promptLength: buffer.length } },
+        })))
+        // Ligne vide entre l'écho et la réponse : c'est là que le pont coupe.
+        process.stdout.write('\r\n   ' + buffer + '\r\n\r\n')
+        process.stdout.write('   premiere ligne de la reponse, encore inachevee\r\n')
+      }
       buffer = ''
     } else {
       buffer += char
@@ -241,11 +331,47 @@ function take(prompt) {
   )
 }
 
+// Comme la TUI réelle : mode brut, sinon POSIX livre Entrée en « \n ».
+process.stdin.setRawMode(true)
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk) => {
   for (const char of chunk) {
     if (char === '\r') {
       take(buffer.replace(/\s+/g, ' ').trim())
+      buffer = ''
+    } else {
+      buffer += char
+    }
+  }
+})
+process.stdin.resume()
+setInterval(() => {}, 1_000)
+`
+
+/**
+ * Fausse TUI récente : le bandeau d'accueil n'a plus de quota, et le pied
+ * « hours daily » n'apparaît qu'après avoir fait défiler `/model` à la molette.
+ * C'est exactement le parcours de `/quota` depuis la refonte de la CLI.
+ */
+const SCROLLING_CLI = String.raw`
+const initial = 'DeepSeek V4.1 Flash Fast • max · /model to change · Chat: New chat\r\n'
+const panel = '↑↓ choose model · Tab reasoning · Enter select · Esc cancel\r\nPREMIUM\r\n'
+const footer = 'FREE · 9/21 hours daily · resets in 3h 21m\r\n'
+process.stdout.write(initial)
+process.stdin.setRawMode(true)
+process.stdin.setEncoding('utf8')
+let buffer = ''
+let wheels = 0
+process.stdin.on('data', (chunk) => {
+  // La molette SGR arrive par lots de deux : trois événements suffisent.
+  if (chunk.includes('\x1b[<65;')) {
+    wheels += 1
+    if (wheels === 3) process.stdout.write(footer)
+    return
+  }
+  for (const char of chunk) {
+    if (char === '\r') {
+      if (buffer.trim() === '/model') process.stdout.write(panel)
       buffer = ''
     } else {
       buffer += char
@@ -275,6 +401,12 @@ const runningHourBin = path.join(root, 'fausse-cli-heure-en-cours.cjs')
 writeFileSync(runningHourBin, RUNNING_HOUR_CLI, 'utf8')
 const exhaustedBin = path.join(root, 'fausse-cli-quota-epuise.cjs')
 writeFileSync(exhaustedBin, EXHAUSTED_CLI, 'utf8')
+const scrollingBin = path.join(root, 'fausse-cli-scroll.cjs')
+writeFileSync(scrollingBin, SCROLLING_CLI, 'utf8')
+const interruptibleBin = path.join(root, 'fausse-cli-interruptible.cjs')
+writeFileSync(interruptibleBin, INTERRUPTIBLE_CLI, 'utf8')
+const liveBin = path.join(root, 'fausse-cli-session-vivante.cjs')
+writeFileSync(liveBin, LIVE_CLI, 'utf8')
 
 test('l’écran alimente un flux fin, avant que le transcript ne reçoive quoi que ce soit', async () => {
   const projectDir = path.join(root, 'projet-peinture')
@@ -351,6 +483,25 @@ test('un compte à 0 h n’empêche pas un tour dans l’heure déjà payée', a
   }
 })
 
+test('la relecture du quota scrolle /model jusqu’au pied « hours daily »', async () => {
+  const projectDir = path.join(root, 'projet-scroll')
+  const session = await FreebuffSession.start({
+    projectDir,
+    profileDir: path.join(root, 'profil-scroll'),
+    bin: process.execPath,
+    args: [scrollingBin],
+    bootMs: 1_500,
+  })
+
+  try {
+    const quota = await session.refreshQuota()
+    assert.equal(quota?.remainingHours, 9)
+    assert.equal(quota?.totalHours, 21)
+  } finally {
+    session.stop()
+  }
+})
+
 test('un compte à 0 h sans heure en cours refuse toujours la session', async () => {
   await assert.rejects(
     () =>
@@ -385,5 +536,107 @@ test('un prompt est accepté sur le journal de la CLI, sans message `user`', asy
     assert.notEqual(session.chatRef, null)
   } finally {
     session.stop()
+  }
+})
+
+test('l’heure en cours se lit dans le fichier de session de la CLI', async () => {
+  const session = await FreebuffSession.start({
+    projectDir: path.join(root, 'projet-heure-session'),
+    profileDir: path.join(root, 'profil-heure-session'),
+    bin: process.execPath,
+    args: [liveBin],
+    bootMs: 1_500,
+  })
+
+  try {
+    const left = session.sessionLeft
+    assert.ok(left !== null, 'la session doit exposer la fin de son heure')
+    assert.ok(left.minutes > 25 && left.minutes <= 30, `minutes inattendues : ${String(left.minutes)}`)
+    assert.equal(left.totalMinutes, 60)
+  } finally {
+    session.stop()
+  }
+})
+
+test('une heure déjà finie rend zéro minute, jamais un négatif', async () => {
+  process.env.FAKE_EXPIRES_OFFSET_MS = '-60000'
+  try {
+    const session = await FreebuffSession.start({
+      projectDir: path.join(root, 'projet-heure-finie'),
+      profileDir: path.join(root, 'profil-heure-finie'),
+      bin: process.execPath,
+      args: [liveBin],
+      bootMs: 1_500,
+    })
+
+    try {
+      assert.equal(session.sessionLeft?.minutes, 0)
+    } finally {
+      session.stop()
+    }
+  } finally {
+    delete process.env.FAKE_EXPIRES_OFFSET_MS
+  }
+})
+
+test('une interruption douce rend le tour `stopped` et laisse la CLI vivante', async () => {
+  const session = await FreebuffSession.start({
+    projectDir: path.join(root, 'projet-interruption'),
+    profileDir: path.join(root, 'profil-interruption'),
+    bin: process.execPath,
+    args: [interruptibleBin],
+    bootMs: 1_500,
+  })
+
+  try {
+    let interrupted = false
+    const result = await session.send(
+      'ecris une reponse interrompue',
+      () => {},
+      () => {
+        if (interrupted) return
+        interrupted = true
+        session.interrupt()
+      },
+    )
+
+    assert.equal(result.finish, 'stopped')
+    assert.equal(session.alive, true, 'la CLI reste utilisable pour le message suivant')
+  } finally {
+    session.stop()
+  }
+})
+
+test('une CLI qui ignore `Esc` est tuée au lieu de travailler en fond', async () => {
+  process.env.FAKE_IGNORE_ESC = '1'
+  try {
+    const session = await FreebuffSession.start({
+      projectDir: path.join(root, 'projet-esc-ignore'),
+      profileDir: path.join(root, 'profil-esc-ignore'),
+      bin: process.execPath,
+      args: [interruptibleBin],
+      bootMs: 1_500,
+      interruptGraceMs: 400,
+    })
+
+    try {
+      let interrupted = false
+      const result = await session.send(
+        'ecris une reponse qui ne s’arretera pas',
+        () => {},
+        () => {
+          if (interrupted) return
+          interrupted = true
+          session.interrupt()
+        },
+      )
+
+      assert.equal(result.finish, 'stopped')
+      assert.equal(session.alive, false, 'rien ne doit continuer en arrière-plan')
+    } finally {
+      session.stop()
+    }
+  } finally {
+    delete process.env.FAKE_IGNORE_ESC
   }
 })

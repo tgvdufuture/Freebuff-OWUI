@@ -170,7 +170,7 @@ export function turnSteps(entries: TranscriptEntry[]): TurnStep[] {
       if (block.type === 'tool') {
         const name = typeof block.toolName === 'string' && block.toolName ? block.toolName : 'outil'
         // L'appel `ask_user` n'est pas une étape : le pont rend la question
-        // elle-même (carte ou texte numéroté). L'afficher en `🔧 ask_user`
+        // elle-même (carte ou texte numéroté). L'afficher en `ask_user`
         // ajoutait une ligne technique devant la question.
         if (name === 'ask_user') continue
         // Une suggestion de suite n'est pas un outil comme les autres : ce sont
@@ -193,7 +193,10 @@ export function turnSteps(entries: TranscriptEntry[]): TurnStep[] {
 const escapeTick = (text: string): string => text.replace(/`/g, '´')
 
 /** Libellé du bloc replié qui regroupe une séquence de travail. */
-export const WORK_SUMMARY = '🔧 Travail'
+export const WORK_SUMMARY = 'Travail'
+
+/** Libellé d'une réflexion : son titre, puis le début de son texte. */
+const REASONING_SUMMARY = 'Réflexion'
 
 /** Une étape de TRAVAIL (réflexion ou outil), par opposition à une réponse. */
 function isWork(step: TurnStep): boolean {
@@ -220,12 +223,18 @@ function preview(text: string): string {
     .trim()
 }
 
-/** L'aperçu d'une étape, icône comprise. */
+/** Le titre d'une réflexion : son libellé et son début, ou son libellé seul. */
+function reasoningTitle(text: string): string {
+  const head = preview(text)
+  return head === '' ? REASONING_SUMMARY : `${REASONING_SUMMARY} · ${head}`
+}
+
+/** L'aperçu d'une étape, libellé compris. */
 function stepPreview(step: TurnStep): string {
-  if (step.kind === 'reasoning') return `🧠 ${preview(step.text)}`
+  if (step.kind === 'reasoning') return reasoningTitle(step.text)
   if (step.kind === 'tool') {
     const detail = preview(step.detail)
-    return detail === '' ? `🔧 ${step.name}` : `🔧 ${step.name} — ${detail}`
+    return detail === '' ? step.name : `${step.name} — ${detail}`
   }
   return ''
 }
@@ -238,7 +247,7 @@ function stepPreview(step: TurnStep): string {
  */
 function reasoningMarkdown(text: string): string {
   const shown = maskSecrets(text)
-  return `<details>\n<summary>🧠 ${preview(shown)}</summary>\n\n${shown}\n\n</details>`
+  return `<details>\n<summary>${reasoningTitle(shown)}</summary>\n\n${shown}\n\n</details>`
 }
 
 /** Une étape DANS le bloc « Travail » : réflexion repliée, outil en une ligne. */
@@ -250,7 +259,7 @@ function innerMarkdown(step: TurnStep, followupUrl: FollowupUrl | null): string 
 
 function toolMarkdown(step: TurnStep & { kind: 'tool' }): string {
   const detail = step.detail === '' ? '' : ` — \`${escapeTick(step.detail)}\``
-  return `🔧 **${step.name}**${detail}`
+  return `**${step.name}**${detail}`
 }
 
 /**
@@ -341,19 +350,49 @@ export type FollowupUrl = (prompt: string) => string | null
 const escapeLabel = (text: string): string => text.replace(/[[\]]/g, '')
 
 /**
- * Une ligne cliquable par suite proposée.
+ * Une ligne par suite proposée.
  *
- * Sans constructeur de lien (tests, diagnostic), les libellés restent lisibles
- * en clair — jamais un lien mort.
+ * Avec un constructeur de lien (chat OpenWebUI), le clic envoie le prompt à la
+ * CLI. Sans lui (chat Pi/Orca, tests, diagnostic), un lien n'enverrait rien —
+ * il ouvrirait une page — donc le prompt part en clair dans un `code`, prêt à
+ * être renvoyé tel quel.
  */
 function followupsMarkdown(items: Followup[], followupUrl: FollowupUrl | null): string {
   const lines: string[] = []
   for (const item of items) {
-    const url = followupUrl === null ? null : followupUrl(item.prompt)
     const label = escapeLabel(item.label)
-    lines.push(url === null ? `🔧 **${FOLLOWUP_TOOL}** — ${label}` : `🔧 **[${label}](${url})**`)
+    const url = followupUrl === null ? null : followupUrl(item.prompt)
+    if (url !== null) {
+      lines.push(`**[${label}](${url})**`)
+      continue
+    }
+    const prompt = escapeTick(item.prompt.replace(/\s+/g, ' ').trim())
+    lines.push(prompt === label ? `**${label}**` : `**${label}** — \`${prompt}\``)
   }
   return lines.join('\n')
+}
+
+/**
+ * Les suites d'un tour rendu SANS lien (`**libellé** — `prompt``).
+ *
+ * Reçoit la réponse telle que l'archive la garde : la partie VISIBLE, aplatie
+ * (les blocs de travail et leurs lignes d'outil sont déjà retirés, sinon
+ * `read_files` deviendrait une suite). Les suites ferment le tour, donc on ne
+ * garde que la dernière série de lignes collées : une paire `**gras** — `code``
+ * au milieu de la réponse est séparée par du texte, pas par une espace.
+ */
+export function followupsFromMarkdown(markdown: string): Followup[] {
+  const items: Followup[] = []
+  let end = -1
+  for (const match of markdown.matchAll(/\*\*([^*\n]+)\*\* — `([^`\n]+)`/g)) {
+    const at = match.index ?? 0
+    if (end !== -1 && markdown.slice(end, at).trim() !== '') items.length = 0
+    const label = match[1]
+    const prompt = match[2]
+    if (label !== undefined && prompt !== undefined) items.push({ label, prompt })
+    end = at + match[0].length
+  }
+  return items
 }
 
 /** Le tour rendu en markdown, étapes fermées — ce que reçoit OpenWebUI. */

@@ -101,6 +101,26 @@ export function quotaMatchCount(screen: string): number {
 }
 
 /**
+ * Le sélecteur `/model` est ouvert. Depuis la mise à jour de la TUI, le quota
+ * n'est plus dans le bandeau d'accueil : il faut ouvrir ce panneau et le faire
+ * défiler jusqu'en bas. On n'envoie les molettes que lorsque ce panneau est
+ * réellement là, pour ne pas faire défiler le chat à la place.
+ */
+export function modelPanelVisible(screen: string): boolean {
+  return /choose model/i.test(screen)
+}
+
+/**
+ * Une molette vers le bas (SGR, bouton 65), au centre du panneau.
+ *
+ * Dans la TUI réelle, `PageDown` et `End` ne font rien au sélecteur ; la
+ * molette est le seul geste qui atteint le pied « hours daily » sans choisir
+ * un modèle. `Esc` annule ensuite le panneau, donc la sélection déplacée
+ * n'est pas appliquée.
+ */
+export const WHEEL_DOWN = '\x1b[<65;60;20M'
+
+/**
  * Compte à rebours de la SESSION, dans le pied de la TUI.
  *
  * Mesuré sur les captures réelles : `59m left` à côté de `8/12 hours remaining`,
@@ -188,7 +208,8 @@ export const REFUSAL_MESSAGES: Record<RefusalCode, string> = {
     'Slow, Nemotron 3.5 Lightning ou MiniMax M3.1 Flash), ou attends le reset du quota.',
   concurrent_sessions:
     'limite de sessions Freebuff atteinte (CLI + Desktop). Ferme une session déjà ouverte, ' +
-    'puis relance. Le pont ne tue aucune session tout seul.',
+    'puis relance. Le pont ferme les CLI restées sans message, mais une session ' +
+    'récemment utilisée reste ouverte.',
   models_unavailable:
     'aucun modèle disponible sur cette connexion pour ce profil. Change de modèle dans ' +
     'Freebuff, puis relance.',

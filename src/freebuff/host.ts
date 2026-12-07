@@ -13,9 +13,9 @@
  *    prompts écrits dans la MÊME session se mélangent. Les requêtes d'une
  *    conversation passent donc une par une, dans l'ordre d'arrivée ; deux
  *    conversations ne s'attendent pas, même sur le même dossier.
- * 2. **Aucun redémarrage silencieux.** Si une session meurt, on le dit : la
- *    relancer consommerait une nouvelle session de quota sans que personne ne
- *    l'ait demandé.
+ * 2. **Aucune relance en arrière-plan.** Une session morte n'est rouverte que
+ *    par une consigne de l'utilisateur (`ready(..., reopenDead)`) : un appel
+ *    interne d'OpenWebUI (titre, RAG) ne doit pas consommer une session.
  * 3. **Une limite PAR COMPTE.** Chaque session ouverte coûte une heure de quota :
  *    au-delà de `limit` sessions vivantes sur un même profil, on refuse
  *    explicitement plutôt que d'en ouvrir une de plus dans le dos de
@@ -25,6 +25,10 @@
  *    l'OUVERTURE d'une session. Une session déjà lancée garde son modèle ; un
  *    changement de modèle ferme et relance la session de la conversation
  *    concernée, et seulement elle.
+ * 5. **Une veille d'inactivité.** Une CLI sans tour depuis `idleMs` est fermée :
+ *    elle occupe une session Freebuff (limite CLI + Desktop) même sans message.
+ *    Un tour en cours n'est jamais interrompu, et les lectures de quota ne
+ *    comptent pas comme un tour.
  */
 import path from 'node:path'
 import type { AgentSession, SessionLeftReading } from './session.ts'
@@ -49,8 +53,8 @@ export function choiceIdentity(choice: ModelChoice): string {
 export class SessionGone extends Error {
   constructor() {
     super(
-      'la session Freebuff est terminée. Le pont ne relance pas la CLI tout seul : ' +
-        'redémarre le pont (npm start) pour ouvrir une nouvelle session.',
+      'la session Freebuff de ce chat est terminée. Envoie un nouveau message pour ' +
+        'en ouvrir une neuve ; aucun tour n’a été lancé.',
     )
     this.name = 'SessionGone'
   }
@@ -151,6 +155,8 @@ export interface SessionStop {
 export interface SessionHooks {
   onModelSwitch?: (from: string, to: string, pid: number) => void
   onResume?: (ref: string, pid: number) => void
+  /** Une session inactive vient d'être fermée ; `remaining` dit si le processus a survécu. */
+  onIdleClose?: (status: SessionStatus, stopped: SessionStop) => void
 }
 
 export interface SessionHostOptions {
@@ -161,6 +167,12 @@ export interface SessionHostOptions {
    * Une session déjà ouverte garde le sien : basculer ne la déplace pas.
    */
   account?: () => string
+  /** Ferme une CLI sans tour depuis ce délai. `0` (défaut) désactive. */
+  idleMs?: number
+  /** Horloge injectable pour les tests. */
+  now?: () => number
+  /** Planificateur injectable pour les tests : rend la fonction d'arrêt. */
+  schedule?: (run: () => void, intervalMs: number) => () => void
 }
 
 interface Entry {
@@ -172,6 +184,17 @@ interface Entry {
   continueRef: string | null
   /** Voir `SessionStatus.threadFed`. */
   threadFed: boolean
+  /** Dernier tour (début ou fin) : seuls les tours comptent, pas les lectures. */
+  lastTurnAt: number
+  /** Opérations en cours : une session occupée n'est jamais fermée par la veille. */
+  active: number
+}
+
+/** Minuteur de veille : `unref()` pour qu'il ne retienne jamais le processus. */
+const defaultIdleSchedule = (run: () => void, intervalMs: number): (() => void) => {
+  const timer = setInterval(run, intervalMs)
+  timer.unref()
+  return () => clearInterval(timer)
 }
 
 export class SessionHost {
@@ -182,6 +205,8 @@ export class SessionHost {
   /** Profil d'une session qui s'ouvre maintenant ; `''` sans compte déclaré. */
   private readonly currentAccount: () => string
   private readonly entries = new Map<string, Entry>()
+  /** Relectures `/model` en cours, par compte. */
+  private readonly quotaRefreshes = new Map<string, Promise<QuotaView | null>>()
   /**
    * Chaînes de sérialisation PAR PROJET — tenues à part des entrées pour qu'une
    * première requête sur un projet neuf soit déjà dans la file avant que la
@@ -190,6 +215,12 @@ export class SessionHost {
   private readonly chains = new Map<string, Promise<unknown>>()
   /** Section critique globale : `settings.json` est partagé par tout le profil. */
   private boot: Promise<unknown> = Promise.resolve()
+  /** Délai sans tour au-delà duquel une CLI est fermée ; `0` désactive. */
+  private readonly idleMs: number
+  /** Horloge injectable (tests). */
+  private readonly now: () => number
+  /** Arrêt du minuteur de veille, ou `null` sans minuteur. */
+  private idleTimer: (() => void) | null = null
 
   constructor(
     open: (projectDir: string, continueRef: string | undefined, profileDir: string) => Promise<AgentSession>,
@@ -202,6 +233,14 @@ export class SessionHost {
     this.hooks = hooks
     this.limit = options.limit ?? 3
     this.currentAccount = options.account ?? (() => '')
+    this.idleMs = options.idleMs ?? 0
+    this.now = options.now ?? Date.now
+    if (this.idleMs > 0) {
+      // Une vérification par minute au plus : la session est fermée juste après
+      // son échéance, sans réveiller le pont plus souvent.
+      const every = Math.min(this.idleMs, 60_000)
+      this.idleTimer = (options.schedule ?? defaultIdleSchedule)(() => this.closeIdle(), every)
+    }
   }
 
   /**
@@ -238,6 +277,52 @@ export class SessionHost {
       if (entry.session.quota?.found === true) return entry.session.quota
     }
     return null
+  }
+
+  /** Une session VIVANTE existe-t-elle sur ce compte ? (lecture gratuite) */
+  hasLiveSession(account: string): boolean {
+    for (const entry of this.entries.values()) {
+      if (entry.session.alive && entry.account === account) return true
+    }
+    return false
+  }
+
+  /**
+   * Quota d'une session vivante d'UN compte, sans lancer de TUI.
+   *
+   * Plusieurs chats peuvent vivre sur le même compte : le premier bandeau lu
+   * répond. `null` si aucune session de ce compte n'a affiché son bilan.
+   */
+  liveQuota(account: string): QuotaView | null {
+    for (const entry of this.entries.values()) {
+      if (!entry.session.alive || entry.account !== account) continue
+      if (entry.session.quota?.found === true) return entry.session.quota
+    }
+    return null
+  }
+
+  /**
+   * Relit le quota d'un compte dans une de ses sessions vivantes (`/model`).
+   *
+   * Une seule relecture à la fois par compte : deux `/model` concurrents
+   * pourraient laisser un panneau ouvert et fausser le prochain tour.
+   */
+  async refreshQuotaFor(account: string): Promise<QuotaView | null> {
+    const running = this.quotaRefreshes.get(account)
+    if (running !== undefined) return running
+    const task = (async () => {
+      for (const [key, entry] of this.entries) {
+        if (!entry.session.alive || entry.account !== account) continue
+        if (entry.session.refreshQuota === undefined) continue
+        return this.useExisting(key, session => session.refreshQuota?.() ?? Promise.resolve(null))
+      }
+      return null
+    })()
+    this.quotaRefreshes.set(
+      account,
+      task.finally(() => this.quotaRefreshes.delete(account)),
+    )
+    return task
   }
 
   /**
@@ -287,10 +372,51 @@ export class SessionHost {
   }
 
   /**
+   * Ferme les sessions sans tour depuis `idleMs`.
+   *
+   * Chaque CLI vivante occupe une session Freebuff (limite CLI + Desktop) : une
+   * conversation laissée de côté doit rendre son slot. Une session qui exécute
+   * un tour (`active > 0`) n'est jamais fermée : un agent peut travailler
+   * longtemps sans écrire de message. Les lectures de quota ne comptent pas
+   * comme un tour, sinon la barre d'OpenWebUI garderait tout ouvert.
+   */
+  closeIdle(now = this.now()): SessionStatus[] {
+    if (this.idleMs <= 0) return []
+    const cutoff = now - this.idleMs
+    const closed: SessionStatus[] = []
+    for (const [key, entry] of this.entries) {
+      if (!entry.session.alive || entry.active > 0 || entry.lastTurnAt > cutoff) continue
+      const { pid, alive, chatRef, projectDir } = entry.session
+      const status: SessionStatus = {
+        key,
+        pid,
+        alive,
+        chatRef,
+        projectDir,
+        threadFed: entry.threadFed,
+        account: entry.account,
+      }
+      const stopped = entry.session.stop()
+      this.hooks.onIdleClose?.(status, { pid: status.pid, ...stopped })
+      if (!stopped.ok || stopped.remaining) {
+        // Le processus a survécu : retenter au prochain délai complet plutôt
+        // que de marteler `taskkill` à chaque minute.
+        entry.lastTurnAt = this.now()
+        continue
+      }
+      this.entries.delete(key)
+      closed.push(status)
+    }
+    return closed
+  }
+
+  /**
    * Arrête toutes les sessions et leur arbre de processus. Appelé à l'arrêt du
    * pont (un `freebuff.exe` orphelin consommerait un slot).
    */
   stop(): SessionStop[] {
+    this.idleTimer?.()
+    this.idleTimer = null
     const results: SessionStop[] = []
     for (const { session } of this.entries.values()) {
       const result = session.stop()
@@ -305,10 +431,16 @@ export class SessionHost {
    * Démarre la session du projet si besoin, sans écrire de prompt. Permet de
    * rendre un refus de quota en erreur HTTP avant d'ouvrir un flux SSE.
    */
-  ready(target: SessionTarget, model?: ModelChoice, continueRef?: string): Promise<SessionStatus> {
+  ready(
+    target: SessionTarget,
+    model?: ModelChoice,
+    continueRef?: string,
+    reopenDead = false,
+    account?: string,
+  ): Promise<SessionStatus> {
     const ref = targetOf(target)
     return this.queue(ref.key, async () => {
-      await this.ensure(target, model, continueRef)
+      await this.ensure(target, model, continueRef, reopenDead, account)
       const entry = this.entries.get(ref.key)
       if (entry === undefined) throw new SessionGone()
       const { pid, alive, chatRef } = entry.session
@@ -373,6 +505,8 @@ export class SessionHost {
           model: current?.model ?? null,
           continueRef: null,
           threadFed: false,
+          lastTurnAt: this.now(),
+          active: 0,
         })
         const { pid, alive, chatRef } = session
         return { key, pid, alive, chatRef, projectDir: session.projectDir, threadFed: false, account }
@@ -386,9 +520,27 @@ export class SessionHost {
     fn: (session: AgentSession) => Promise<T>,
     model?: ModelChoice,
     continueRef?: string,
+    account?: string,
+    reopenDead = false,
   ): Promise<T> {
     const ref = targetOf(target)
-    return this.queue(ref.key, async () => fn(await this.ensure(target, model, continueRef)))
+    return this.queue(ref.key, async () => {
+      const session = await this.ensure(target, model, continueRef, reopenDead, account)
+      const entry = this.entries.get(ref.key)
+      if (entry !== undefined) {
+        entry.active += 1
+        entry.lastTurnAt = this.now()
+      }
+      try {
+        return await fn(session)
+      } finally {
+        const current = this.entries.get(ref.key)
+        if (current !== undefined) {
+          current.active = Math.max(0, current.active - 1)
+          current.lastTurnAt = this.now()
+        }
+      }
+    })
   }
 
   /**
@@ -402,8 +554,27 @@ export class SessionHost {
     return this.queue(ref.key, async () => {
       const entry = this.entries.get(ref.key)
       if (entry === undefined || !entry.session.alive) return null
-      return fn(entry.session)
+      entry.active += 1
+      try {
+        return await fn(entry.session)
+      } finally {
+        entry.active = Math.max(0, entry.active - 1)
+      }
     })
+  }
+
+  /**
+   * Interrompt le tour en cours de la session d'une conversation (`Esc`).
+   *
+   * Volontairement HORS file : une interruption qui attendrait la fin du tour
+   * n'arrêterait rien. Rend `false` quand aucune session vivante ne peut
+   * s'interrompre.
+   */
+  interrupt(target: SessionTarget): boolean {
+    const entry = this.entries.get(targetOf(target).key)
+    if (entry === undefined || !entry.session.alive || entry.session.interrupt === undefined) return false
+    entry.session.interrupt()
+    return true
   }
 
   /** Met `run` à la suite de la file de la SESSION, sans jamais la laisser rejetée. */
@@ -420,55 +591,127 @@ export class SessionHost {
     return next
   }
 
-  private async ensure(target: SessionTarget, model?: ModelChoice, continueRef?: string): Promise<AgentSession> {
+  private async ensure(
+    target: SessionTarget,
+    model?: ModelChoice,
+    continueRef?: string,
+    reopenDead = false,
+    account?: string,
+  ): Promise<AgentSession> {
     const { key, projectDir } = targetOf(target)
     const current = this.entries.get(key)
 
     if (current !== undefined) {
-      if (!current.session.alive) throw new SessionGone()
-      // Le modèle d'abord : sa bascule relance déjà la CLI, et reprendre la
-      // conversation après évite de perdre le fil deux fois.
-      if (model !== undefined && current.model !== null && choiceIdentity(model) !== choiceIdentity(current.model)) {
-        await this.switchModel(key, projectDir, model)
-      }
-      let entry = this.entries.get(key)
-      if (entry === undefined) throw new SessionGone()
-      if (continueRef !== undefined && entry.continueRef !== continueRef) {
-        await this.switchConversation(key, projectDir, continueRef)
-        entry = this.entries.get(key)
+      if (!current.session.alive) {
+        if (!reopenDead) throw new SessionGone()
+        // Consigne de l'utilisateur : la CLI morte est remplacée par une neuve.
+        // `threadFed` reste faux, donc le fil sera rejoué dans la nouvelle.
+        this.entries.delete(key)
+      } else {
+        // Le compte d'abord : une session sur un autre compte est fermée et
+        // rouverte sur celui demandé. Le fil sera rejoué (`threadFed` faux).
+        if (account !== undefined && current.account !== account) {
+          await this.switchAccount(key, projectDir, account, model)
+          const switched = this.entries.get(key)
+          if (switched === undefined) throw new SessionGone()
+          return switched.session
+        }
+        // Le modèle ensuite : sa bascule relance déjà la CLI, et reprendre la
+        // conversation après évite de perdre le fil deux fois.
+        if (model !== undefined && current.model !== null && choiceIdentity(model) !== choiceIdentity(current.model)) {
+          await this.switchModel(key, projectDir, model)
+        }
+        let entry = this.entries.get(key)
         if (entry === undefined) throw new SessionGone()
+        if (continueRef !== undefined && entry.continueRef !== continueRef) {
+          await this.switchConversation(key, projectDir, continueRef)
+          entry = this.entries.get(key)
+          if (entry === undefined) throw new SessionGone()
+        }
+        return entry.session
       }
-      return entry.session
     }
 
-    const account = this.currentAccount()
-    if (this.aliveCount(account) >= this.limit) throw new TooManySessions(this.limit, projectDir, account)
+    const birth = this.requestedAccount(account)
+    if (this.aliveCount(birth) >= this.limit) throw new TooManySessions(this.limit, projectDir, birth)
 
     // Ouverture sérialisée GLOBALEMENT : le modèle s'écrit dans un fichier
     // partagé, puis la CLI démarre avec cette valeur.
     return this.withBoot(async () => {
       const again = this.entries.get(key)
       if (again !== undefined) {
-        if (!again.session.alive) throw new SessionGone()
-        return again.session
+        if (!again.session.alive) {
+          if (!reopenDead) throw new SessionGone()
+          this.entries.delete(key)
+        } else {
+          return again.session
+        }
       }
-      // Relu ici : une bascule pendant l'attente change le compte de la
-      // session qui va naître, donc les slots déjà pris.
-      const birth = this.currentAccount()
-      if (this.aliveCount(birth) >= this.limit) throw new TooManySessions(this.limit, projectDir, birth)
-      if (model !== undefined) this.settings.set(model, birth)
-      const session = await this.open(projectDir, continueRef, birth)
+      // Relu ici : sans compte demandé, une bascule pendant l'attente change
+      // le compte de la session qui va naître, donc les slots déjà pris.
+      const born = this.requestedAccount(account)
+      if (this.aliveCount(born) >= this.limit) throw new TooManySessions(this.limit, projectDir, born)
+      if (model !== undefined) this.settings.set(model, born)
+      const session = await this.open(projectDir, continueRef, born)
       if (continueRef !== undefined) this.hooks.onResume?.(continueRef, session.pid)
       this.entries.set(key, {
         session,
-        account: birth,
+        account: born,
         model: model ?? null,
         continueRef: continueRef ?? null,
         // `--continue` porte déjà le fil de la conversation reprise.
         threadFed: continueRef !== undefined,
+        lastTurnAt: this.now(),
+        active: 0,
       })
       return session
     })
+  }
+
+  /**
+   * Ferme la session d'un chat pour la rouvrir sur un AUTRE compte.
+   *
+   * La CLI ne change pas de compte à chaud. Une session reste sur son compte :
+   * on l'arrête, on en ouvre une neuve sur le compte demandé, et le fil sera
+   * rejoué (`threadFed` faux).
+   */
+  private async switchAccount(
+    key: string,
+    projectDir: string,
+    account: string,
+    model?: ModelChoice,
+  ): Promise<void> {
+    const previous = this.entries.get(key)
+    if (previous === undefined) return
+    if (previous.account === account) return
+    // Le compte cible plein : refuser AVANT de fermer la session qui marche.
+    if (this.aliveCount(account) >= this.limit) {
+      throw new TooManySessions(this.limit, projectDir, account)
+    }
+    const stopped = previous.session.stop()
+    if (stopped.remaining) throw new SessionStuck(previous.session.pid)
+
+    this.entries.delete(key)
+
+    const session = await this.withBoot(async () => {
+      // Le modèle s'écrit chez le NOUVEAU compte, jamais chez l'ancien.
+      if (model !== undefined) this.settings.set(model, account)
+      return this.open(projectDir, undefined, account)
+    })
+    this.entries.set(key, {
+      session,
+      account,
+      model: model ?? null,
+      continueRef: null,
+      threadFed: false,
+      lastTurnAt: this.now(),
+      active: 0,
+    })
+  }
+
+  /** Compte demandé, ou le compte courant quand aucun n'est imposé. */
+  private requestedAccount(account: string | undefined): string {
+    return account ?? this.currentAccount()
   }
 
   /**
@@ -493,7 +736,15 @@ export class SessionHost {
       this.settings.set(model, account)
       return this.open(projectDir, undefined, account)
     })
-    this.entries.set(key, { session, account, model, continueRef: null, threadFed: false })
+    this.entries.set(key, {
+      session,
+      account,
+      model,
+      continueRef: null,
+      threadFed: false,
+      lastTurnAt: this.now(),
+      active: 0,
+    })
   }
 
   /**
@@ -516,7 +767,15 @@ export class SessionHost {
     const session = await this.withBoot(async () => this.open(projectDir, continueRef, account))
     this.hooks.onResume?.(continueRef, session.pid)
     // La conversation reprise porte son propre fil : rien à rejouer ensuite.
-    this.entries.set(key, { session, account, model: previous.model, continueRef, threadFed: true })
+    this.entries.set(key, {
+      session,
+      account,
+      model: previous.model,
+      continueRef,
+      threadFed: true,
+      lastTurnAt: this.now(),
+      active: 0,
+    })
   }
 
   /** Une seule écriture de `settings.json` + lancement à la fois, tous projets. */

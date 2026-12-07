@@ -310,6 +310,26 @@ export class Bindings {
     this.flush()
   }
 
+  /**
+   * Le chat le plus récent lié à ce projet, ou `null`.
+   *
+   * Sert au panneau Orca : il connaît le dossier du workspace, pas l'id du chat
+   * que Pi a donné à la conversation.
+   */
+  latestForProject(projectPath: string): string | null {
+    let best: string | null = null
+    let when = -1
+    for (const [chatId, entry] of Object.entries(this.data)) {
+      if (!samePath(entry.projectPath, projectPath)) continue
+      const at = entry.lastTurnAt === 0 ? entry.createdAt : entry.lastTurnAt
+      if (at > when) {
+        when = at
+        best = chatId
+      }
+    }
+    return best
+  }
+
   /** Conversations CLI déjà utilisées par ce chat, la plus récente d'abord. */
   chatRefs(chatId: string): string[] {
     return this.data[chatId]?.chatRefs ?? []

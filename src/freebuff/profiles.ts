@@ -117,6 +117,19 @@ export function profileReport(quotas: ProfileQuota[], at: number): ProfileReport
 }
 
 /**
+ * Écrit les mesures de façon atomique (temporaire + `rename`).
+ *
+ * Une écriture partielle laisserait un `profiles.json` illisible, que le pont
+ * refuse alors de réécrire : les mesures seraient perdues jusqu'à une main humaine.
+ */
+export function writeProfileReport(file: string, report: ProfileReport): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const temp = `${file}.tmp`
+  fs.writeFileSync(temp, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+  fs.renameSync(temp, file)
+}
+
+/**
  * `null` pour un fichier absent, illisible ou d'une autre forme.
  *
  * On ne complète JAMAIS une mesure manquante : une heure inventée vaudrait
@@ -170,6 +183,44 @@ export function mergeProfileReport(
     out.push(reading)
   }
   return out
+}
+
+/**
+ * Une mesure qui ne dit rien de sûr : rien lu, ou un compte qui s'annonce vide
+ * (`0/0`, c'est-à-dire un bilan dont le plafond lui-même vaut 0).
+ *
+ * La TUI peint parfois une valeur avant d'avoir fini de charger le bilan (même
+ * forme que `0/12`, et `0/0` quand le plafond n'est pas encore connu) : une
+ * seule lecture ne suffit pas à décider qu'un compte n'a aucune heure.
+ */
+function ambiguousQuota(quota: ProfileQuota): boolean {
+  return quota.remainingHours === null || quota.totalHours === null || quota.totalHours === 0
+}
+
+/**
+ * Sonde un profil, puis redemande UNE fois une mesure ambiguë.
+ *
+ * Mesuré le 2026-11-05 : au lancement, `manicode` a été noté « illisible »
+ * alors qu'une sonde fraîche lit son `0/0` en ~9 s, et `freebuff2` a été noté
+ * `0/0` puis a rendu `3/3` après le remplacement de ses credentials. Une TUI
+ * lente (reconnexion ~40 s) ou un bilan encore en chargement ne doit pas figer
+ * une mesure pour tout le lancement.
+ *
+ * Le second essai ne prend JAMAIS la place d'une mesure lisible : s'il ne rend
+ * rien, c'est la première lecture qui est conservée (jamais une heure
+ * inventée, jamais une mesure effacée).
+ */
+export async function probeProfile(
+  profile: string,
+  probe: (profile: string) => Promise<ProfileQuota>,
+  retryDelayMs = 0,
+): Promise<ProfileQuota> {
+  const first = await probe(profile)
+  if (!ambiguousQuota(first)) return first
+
+  if (retryDelayMs > 0) await new Promise(resolve => setTimeout(resolve, retryDelayMs))
+  const second = await probe(profile)
+  return second.remainingHours === null ? first : second
 }
 
 /**

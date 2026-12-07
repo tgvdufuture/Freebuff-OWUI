@@ -128,14 +128,15 @@ test('un tour qui streame déjà n’affiche pas l’indicateur au milieu de la 
     })
     .join('')
 
-  assert.doesNotMatch(text, /⏳/)
+  assert.doesNotMatch(text, /\p{Extended_Pictographic}/u)
   assert.equal(content, 'morceau final')
 })
 
 test('un tour long affiche un indicateur d’activité puis la réponse, sans doublon', async () => {
   const text = await bindAndStream(600, 'chat-lent')
 
-  assert.match(text, /⏳ Tour en cours/)
+  assert.match(text, /Tour en cours/)
+  assert.doesNotMatch(text, /\p{Extended_Pictographic}/u, 'l’indicateur ne porte aucun emoji')
   assert.doesNotMatch(text, /un bloc/, 'l’indicateur ne doit plus promettre une réponse en bloc')
   assert.match(text, /réponse finale : travaille/)
   assert.equal(text.match(/réponse finale : travaille/g)?.length, 1, 'texte de réponse dupliqué')
@@ -146,6 +147,7 @@ test('un tour long affiche un indicateur d’activité puis la réponse, sans do
 test('un rechargement pendant le tour ne tue pas la session et rejoue la réponse', async () => {
   const sent: string[] = []
   let stops = 0
+  let interrupts = 0
 
   /** Tour qui dure assez pour qu'on coupe la connexion au milieu. */
   class DetachSession implements AgentSession {
@@ -162,6 +164,10 @@ test('un rechargement pendant le tour ne tue pas la session et rejoue la répons
       sent.push(prompt)
       await new Promise(resolve => setTimeout(resolve, 300))
       return { text: 'réponse longue', reasoning: '', finish: 'ok', refusal: null }
+    }
+
+    interrupt(): void {
+      interrupts++
     }
 
     stop(): StopResult {
@@ -212,6 +218,87 @@ test('un rechargement pendant le tour ne tue pas la session et rejoue la répons
   assert.match(body.choices[0]?.message.content ?? '', /réponse longue/)
   assert.deepEqual(sent, ['travaille'], 'le rechargement ne doit pas relancer de tour')
   assert.equal(stops, 0, 'la session ne doit pas être tuée par une déconnexion')
+  assert.equal(interrupts, 0, 'un chat OpenWebUI laisse son tour finir en fond')
+
+  await app.close()
+})
+
+test('le Stop d’Orca interrompt le tour au lieu de le laisser finir', async () => {
+  let interrupts = 0
+  let stops = 0
+
+  class PiSession implements AgentSession {
+    readonly pid = 6363
+    readonly chatRef = 'ref-pi'
+    readonly projectDir: string
+    readonly alive = true
+
+    constructor(dir: string) {
+      this.projectDir = dir
+    }
+
+    /** Tour en cours : il ne se termine que si on l'interrompt. */
+    async send(): Promise<TurnResult> {
+      await new Promise<void>(resolve => {
+        this.release = resolve
+      })
+      return { text: 'réponse jamais lue', reasoning: '', finish: 'stopped', refusal: null }
+    }
+
+    private release: (() => void) | null = null
+
+    interrupt(): void {
+      interrupts++
+      this.release?.()
+    }
+
+    stop(): StopResult {
+      stops++
+      return { ok: true, remaining: false }
+    }
+  }
+
+  const app = buildServer({ openSession: async dir => new PiSession(dir) })
+  const bound = await app.inject({
+    method: 'POST',
+    url: '/v1/chat/completions',
+    headers: { ...AUTH, 'x-openwebui-chat-id': 'orca-pi-01a242a3-03d1-7306-b30b-477856d4e04d' },
+    payload: {
+      model: 'freebuff-new',
+      stream: false,
+      messages: [{ role: 'user', content: ALPHA }],
+    },
+  })
+  assert.equal(bound.statusCode, 200)
+
+  await app.listen({ host: '127.0.0.1', port: 0 })
+  const port = (app.server.address() as AddressInfo).port
+  const controller = new AbortController()
+  const running = fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      ...AUTH,
+      'content-type': 'application/json',
+      'x-openwebui-chat-id': 'orca-pi-01a242a3-03d1-7306-b30b-477856d4e04d',
+    },
+    body: JSON.stringify({
+      model: MODEL,
+      stream: true,
+      messages: [{ role: 'user', content: 'travaille' }],
+    }),
+    signal: controller.signal,
+  })
+  await new Promise(resolve => setTimeout(resolve, 120))
+  controller.abort()
+  await running.catch(() => null)
+
+  // Le Stop d'Orca est une déconnexion : l'interruption doit partir sans
+  // attendre la fin du tour (une file l'aurait rendue inutile).
+  const until = Date.now() + 2_000
+  while (interrupts === 0 && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 20))
+
+  assert.equal(interrupts, 1, 'le tour doit être interrompu')
+  assert.equal(stops, 0, 'la session reste ouverte pour le message suivant')
 
   await app.close()
 })
@@ -219,7 +306,7 @@ test('un rechargement pendant le tour ne tue pas la session et rejoue la répons
 test('un tour rapide n’affiche aucun indicateur', async () => {
   const text = await bindAndStream(0, 'chat-rapide')
 
-  assert.doesNotMatch(text, /⏳/)
+  assert.doesNotMatch(text, /Tour en cours/)
   assert.match(text, /réponse finale : travaille/)
   assert.equal(text.split('\n').filter(line => line.startsWith('data: ')).at(-1), 'data: [DONE]')
 })

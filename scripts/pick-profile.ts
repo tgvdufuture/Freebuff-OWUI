@@ -19,6 +19,7 @@ import path from 'node:path'
 import { killTree } from '../src/freebuff/kill.ts'
 import {
   discoverProfiles,
+  probeProfile,
   profileReport,
   profilesFile,
   selectProfile,
@@ -29,6 +30,12 @@ const PROBE_SCRIPT = path.join(import.meta.dirname, '..', 'src', 'freebuff', 'qu
 const PROBE_CWD = path.resolve('data', 'quota-probe-cwd')
 /** La sonde attend 45 s au plus (reconnexion mesurée ~40 s) : on lui laisse de l'air. */
 const PROBE_TIMEOUT_MS = 60_000
+/**
+ * Délai avant de redemander une mesure ambiguë : la TUI de l'essai précédent
+ * vient d'être tuée, et un bilan encore en chargement peut se remplir entre
+ * deux lancements.
+ */
+const RETRY_DELAY_MS = 1_500
 
 function probe(profile: string): Promise<ProfileQuota> {
   return new Promise(resolve => {
@@ -96,12 +103,14 @@ if (forced) {
     const results: ProfileQuota[] = []
     for (const profile of candidates) {
       process.stderr.write(`[profil] ${path.basename(profile)} … `)
-      const result = await probe(profile)
+      const result = await probeProfile(profile, probe, RETRY_DELAY_MS)
       results.push(result)
       const label =
         result.remainingHours === null
           ? 'illisible'
-          : `${result.remainingHours}/${result.totalHours ?? '?'} h`
+          : result.totalHours === 0
+            ? '0/0 h (aucune heure sur ce compte)'
+            : `${result.remainingHours}/${result.totalHours ?? '?'} h`
       process.stderr.write(`${label}\n`)
     }
 

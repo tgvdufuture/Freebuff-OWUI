@@ -20,6 +20,7 @@
  * variables (date, contexte) qui feraient croire à une édition à chaque tour.
  */
 import crypto from 'node:crypto'
+import { imagesOf } from './freebuff/attachments.ts'
 
 export interface ThreadMessage {
   role: string
@@ -42,6 +43,18 @@ function textOf(content: unknown): string {
   return ''
 }
 
+/**
+ * Texte + empreinte des images, pour qu'une image différente ne passe pas
+ * pour la même consigne (sinon « Régénérer » rendrait la réponse précédente).
+ */
+function contentKey(content: unknown): string {
+  const text = textOf(content)
+  const images = imagesOf(content)
+  if (images.length === 0) return text
+  const digests = images.map(image => crypto.createHash('sha256').update(image.data).digest('hex'))
+  return `${text}\u0000images:${digests.join(',')}`
+}
+
 /** Un SHA-256 par message user/assistant, dans l'ordre du fil. */
 export function threadSignatures(messages: ThreadMessage[]): string[] {
   return messages
@@ -49,7 +62,7 @@ export function threadSignatures(messages: ThreadMessage[]): string[] {
     .map(message =>
       crypto
         .createHash('sha256')
-        .update(`${message.role}\u0000${textOf(message.content)}`, 'utf8')
+        .update(`${message.role}\u0000${contentKey(message.content)}`, 'utf8')
         .digest('hex'),
     )
 }
